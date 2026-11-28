@@ -8,7 +8,7 @@
     "test:all": "pnpm -r test",
     "lint": "eslint \"packages/*/src/**/*.{ts,tsx}\" \"packages/web/server/**/*.ts\"",
     "typecheck": "pnpm -r typecheck",
-    "dev": "pnpm --filter @ragingloop/web dev"
+    "dev": "pnpm --filter @ragingloop/core build && pnpm --filter @ragingloop/web dev"
   },
   "devDependencies": {
     "@eslint/js": "^9.21.0",

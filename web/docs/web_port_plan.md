@@ -6,7 +6,7 @@
 
 ## 1. 环境与关键路径基准
 
-- **目标工程根目录**：`/home/kommit/projects/games/RagingLoopRev`
+- **Web 工程根目录**：仓库内的 `web/`。本文的工程路径以该目录为基准。
 - **前置资源分析文档**：`docs/resource_and_script_analysis.md`
 - **正版 Steam 游戏源目录**：`/run/media/kommit/DATA/SteamLibrary/steamapps/common/レイジングループ/ragingloop_Data`
   - **C# 源码参考基准**：`Managed/Assembly-CSharp.dll`（Unity `2018.3.10f1` Mono，未混淆，354 KB；其中 `Plugins/plugin.dll` 经确认为废弃的 `DmmDrm` 空壳，**100% 游戏与脚本解析逻辑均在 `Assembly-CSharp.dll` 中**）
@@ -22,7 +22,7 @@
 采用 **Monorepo（pnpm workspace）** 将“纯逻辑内核（解析器 + 状态机）”与“前端渲染层”彻底解耦，前期 100% 聚焦在无浏览器依赖、可纯 Node/Vitest 高速测试的 `@ragingloop/core` 上：
 
 ```text
-RagingLoopRev/
+RagingLoopRev/web/
 ├── docs/
 │   ├── resource_and_script_analysis.md   # 资源格式逆向报告
 │   └── web_port_plan.md                  # 本移植计划
@@ -44,6 +44,18 @@ RagingLoopRev/
 │   └── web/                              # M4~M5: Vite + React + TypeScript + PixiJS v8 + Web Audio + IndexedDB
 └── pnpm-workspace.yaml
 ```
+
+### 本地运行
+
+从仓库根目录执行：
+
+```sh
+cd web
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+打开 Vite 输出的地址，默认是 `http://localhost:5173`。开发服务器从 `web/assets_extracted/` 读取游戏资源。如果还未提取资源，从 `web/` 运行 `GAME_DATA_DIR=/path/to/ragingloop_Data python3 tools/extract_assets.py`，其中 `GAME_DATA_DIR` 指向本地 Steam 安装的 `ragingloop_Data` 目录。
 
 ---
 
