@@ -26,12 +26,11 @@ class Audio {
         std::array<ndspWaveBuf, bufferCount> buffers{};
         int16_t* memory = nullptr;
     };
-    using Prefetch = std::array<uint8_t, voiceBlocks * rl::imaBlockBytes>;
+    using EncodedBlocks = std::array<uint8_t, voiceBlocks * rl::imaBlockBytes * 2>;
     std::array<Stream, 3> streams{};
     std::map<std::string, Clip> clips;
     std::unique_ptr<FILE, decltype(&std::fclose)> file{nullptr, &std::fclose};
-    Prefetch prefetched{};
-    std::array<uint8_t, voiceBlocks * rl::imaBlockBytes * 2> blocks{};
+    EncodedBlocks prefetched{}, blocks{};
     std::array<int16_t, rl::imaBlockFrames * 2> decoded{};
     const Clip* prefetchedClip = nullptr;
     std::string bgm;
@@ -39,6 +38,12 @@ class Audio {
     u64 fadeTick = 0, requestTick = 0;
     std::vector<double> latency;
     bool waitingForStart = false;
+
+    static std::string voiceKey(const std::string& id) {
+        std::string key = "voice/" + id;
+        for (auto& c : key) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        return key;
+    }
 
     void read(uint32_t at, void* buffer, uint32_t size) {
         if (std::fseek(file.get(), at, SEEK_SET) || std::fread(buffer, 1, size, file.get()) != size)
@@ -208,7 +213,7 @@ public:
     }
     void prefetch(const std::string& voice) {
         if (!available || voice.empty()) return;
-        const auto found = clips.find("voice/" + voice);
+        const auto found = clips.find(voiceKey(voice));
         if (found == clips.end() || prefetchedClip == &found->second) return;
         prefetchedClip = &found->second;
         read(prefetchedClip->offset, prefetched.data(), std::min<size_t>(prefetched.size(), prefetchedClip->size));
@@ -238,9 +243,9 @@ public:
         }
         if (stage.playing && !track.empty() && track != bgm) beginBgm(track);
         if (!stage.playing && !bgm.empty() && fading != -1) stopBgm();
-        if (event.kind == rl::Event::Dialogue && !event.voice.empty()) {
+        if ((event.kind == rl::Event::Dialogue || event.kind == rl::Event::Bonus) && !event.voice.empty()) {
             requestTick = requested;
-            play(1, "voice/" + event.voice);
+            play(1, voiceKey(event.voice));
         }
     }
     void tick(u64 now) {

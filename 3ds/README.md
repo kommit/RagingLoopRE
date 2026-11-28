@@ -76,7 +76,27 @@ SD:/
 
 `local/full/` 保存全量章节、轨迹、`run.json` 和 `coverage.json`。现有真机样段沿用原数据标识和存档格式。样段回归仍用 `make -C 3ds test`。
 
-### 真机验收
+### 全量资源测试包
+
+从仓库根目录运行 `make -C 3ds -j4 package-full`。此目标额外需要 `pkg-config`、libvorbisfile 和 FFmpeg 的 libavcodec、libavutil、libswresample 开发库。图片取自本地 `StreamingAssets` 和 Unity 2018.3 的内置纹理。默认经 `streaming` 链接定位游戏数据，也可用 `GAME_DATA_DIR` 指定 Unity 数据目录。构建需要临时存放重建的 Ogg、音频包和 ZIP，电脑上需预留数 GiB 空间。
+
+生成的 `local/full/RagingLoopFull-SD.zip` 可解压到 SD 卡根目录。它安装在 `SD:/3ds/RagingLoopFull/`，通过 Homebrew Launcher 打开 **Raging Loop Full**。测试程序从同一个样段检查点开始，可以在原样段结束位置继续推进，并在自己的目录存档及生成 `metrics.tsv`。真机仍使用本机导出的 `SD:/3ds/dspfirm.cdc`。
+
+- 先听起始台词并推进，核对双人立绘和换脸。到有 BGM 的段落试慢读和连续快翻，再试一次存读档。退出后查看 `metrics.tsv`，重点观察缓冲耗尽、最长帧和线性内存余量。
+- 全量语音采用 22.05 kHz IMA ADPCM，保留原始 13 条立体声语音的声道。音乐用 32 kHz IMA ADPCM，音效用 32 kHz PCM。原立体声 Vorbis 对照文件另存于 `local/full/original-stereo/`。
+- 3DS 正文使用覆盖简中剧本和界面的 16 px 分页字库。另外导出了 Neythal 显示字体。主字体缺少的 3 个字符由 Noto Sans CJK SC 补齐，可用 `CJK_FALLBACK_FONT` 和 `CJK_FALLBACK_INDEX` 配置 TTC 路径和字面索引。
+- 本次打包收录 1,660 张图片及 21,575 条音频。桌面审核覆盖 157,653 个剧情停点，正文字库 4,630 个字形，剧本及界面缺字为零。ZIP 通过完整性校验，大小为 1.10 GiB，解压后为 1.39 GiB。桌面回放估算主字库与同屏舞台纹理合计驻留峰值为 4.64 MiB。
+- 最终包在 Azahar 的 Old 3DS 模式通过启动、对白起播和存读档。短测记录了 3 次对白起播和 1 次缓冲耗尽，真机持续播放仍待测。
+- `local/full/media-audit.json` 记录资源引用、缺字、包体和桌面回放估算的纹理驻留峰值。原始数据中缺少的条目保留在报告里。饰品 `20/acce_08` 在 `scenario06_haru:15689` 出现，测试程序会跳过该部件。缺失的 BGM004 未被剧本引用。
+- 流程图仍使用样段节点。影片、制作人员名单和声优感言有继续按钮，影片画面、完整名单演出和 SpriteStudio 动画留待前端接入。内置动画纹理已随包导出。
+
+### 全量包真机验收
+
+- **多人转场和 BGM、对白并播功能通过。** 从内置检查点推进，确认房石进出画面和千枝实换表情。选择「躲在茅厕里面」后，房石说「……哈哈哈，还真是不得了的指示啊」时可听到 BGM 003 和对白并播。DSP 初始化成功，按 START 退出后正常写入日志。
+- `SD:/3ds/RagingLoopFull/metrics.tsv` 记录了 **4 次缓冲耗尽**，最长帧间隔 **1.17 秒**（1,170.08 ms）。16 次对白起播的中位数为 116.5 ms，P95 为 334.8 ms，最大值为 561.1 ms。线性内存最低剩余约 25.9 MiB。
+- **播放性能待复测。** 用同一检查点重复慢读和连续快翻。现有日志没有记录缓冲耗尽发生的位置或音轨。原始日志保留在 SD 卡。
+
+### 样段真机验收
 
 - 真机可启动并播放对白。取得 KEY/02 后，从流程图回跳可选第二项，重启后仍然解锁。修复版正常显示「样段结束」，按 START 退出后成功导出 `metrics.tsv`。SD 卡上的两份全局存档均通过校验，并保存了钥匙和解锁分支最后一句的已读记录。
 - 本次使用 22.05 kHz 单声道 IMA ADPCM 台词。DSP 初始化成功。记录了 19 次对白缓冲起播，最小值 33.3 ms、中位数 33.7 ms、P95 117.3 ms、最大值 121.9 ms。起播前取消 0 次，缓冲耗尽 1 次。汇总日志未记录缓冲耗尽的时间或音轨。

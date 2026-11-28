@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { core, extracted, local, read } from './corpus.mjs';
-import { reconstructOggFromFsb5Slice } from '../../web/packages/web/server/fsb5OggBuilder.ts';
+import { openAudioSource } from './audio-source.mjs';
 
 const codeDir = fileURLToPath(new URL('../', import.meta.url));
 const tex3ds = path.join(process.env.DEVKITPRO ?? '/opt/devkitpro', 'tools/bin/tex3ds');
@@ -18,10 +18,8 @@ const work = fs.mkdtempSync(path.join(local, 'media-work-'));
 const stops = JSON.parse(fs.readFileSync(path.join(local, 'media.json')));
 const registry = core.parseResourceDef(read('resourcedef'));
 const sounds = core.parseSoundDef(read('sounddef'));
-const manifest = JSON.parse(fs.readFileSync(path.join(extracted, 'audio_manifest.json')));
-const headers = JSON.parse(fs.readFileSync(path.join(extracted, 'vorbis_headers.json')));
 const root = path.join(extracted, 'streaming');
-const source = fs.openSync(process.env.AUDIO_RESOURCE ?? manifest.resourceFile, 'r');
+const { clips, ogg, close } = openAudioSource();
 const images = {};
 const parts = new Map();
 const layouts = new Map();
@@ -62,14 +60,8 @@ function part(assetPath) {
 }
 function sound(kind, id) {
   const resource = kind === 'voice' ? 'voice/' + id : sounds[kind].get(id)?.normalizedResourcePath;
-  if (!resource || !manifest.clips[resource]) throw new Error('Missing audio ' + kind + '/' + id);
+  if (!resource || !clips[resource]) throw new Error('Missing audio ' + kind + '/' + id);
   usedAudio.set(kind + '/' + id, resource);
-}
-function ogg(key) {
-  const clip = manifest.clips[key];
-  const slice = Buffer.alloc(clip.packetsSize);
-  assert.equal(fs.readSync(source, slice, 0, slice.length, clip.packetsOffset), slice.length, key);
-  return reconstructOggFromFsb5Slice(slice, clip, headers[clip.vorbisCrc32]);
 }
 function renderAudio(input, sampleRate, channels, ima) {
   const format = ima ? ['-c:a', 'adpcm_ima_wav', '-block_size', String(256 * channels), '-f', 'wav'] :
@@ -125,7 +117,7 @@ try {
   const audio = fs.openSync(path.join(generatedAssets, 'audio.bin'), 'w');
   try {
     for (const [id, key] of usedAudio) {
-      const clip = manifest.clips[key];
+      const clip = clips[key];
       const input = ogg(key);
       const isVoice = id.startsWith('voice/');
       const isBgm = id.startsWith('bgm/');
@@ -170,7 +162,7 @@ try {
   }
   assert.equal(checkedChannels.size, 2, 'Audited both IMA channel layouts');
   fs.writeFileSync(path.join(generatedAssets, 'audio.tsv'), audioRows.join('\n') + '\n');
-  const stereo = Object.entries(manifest.clips).filter(([key, clip]) => key.startsWith('voice/') && clip.channels === 2);
+  const stereo = Object.entries(clips).filter(([key, clip]) => key.startsWith('voice/') && clip.channels === 2);
   assert.equal(stereo.length, 13);
   const stereoDir = path.join(comparison, 'original-stereo');
   fs.mkdirSync(stereoDir, { recursive: true });
@@ -190,6 +182,6 @@ try {
   fs.renameSync(generatedAssets, out);
   console.log(`${usedAudio.size} audio clips, ${soundSize} bytes, voice at ${rate} Hz, ${stereo.length} original stereo clips`);
 } finally {
-  fs.closeSync(source);
+  close();
   fs.rmSync(work, { recursive: true, force: true });
 }

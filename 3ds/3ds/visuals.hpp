@@ -7,6 +7,7 @@
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+#include <tuple>
 
 inline uint32_t rgba(int r, int g, int b, int a = 255) { return C2D_Color32(r, g, b, a); }
 
@@ -21,28 +22,40 @@ inline Sheet loadSheet(const std::string& file) {
 }
 
 class Font {
-    struct Glyph { Tex3DS_SubTexture sub; int advance; };
-    Sheet sheet;
-    C3D_Tex* texture;
+    struct Glyph { Tex3DS_SubTexture sub; size_t page; int advance; };
+    std::vector<Sheet> sheets;
+    std::vector<C3D_Tex*> textures;
     std::map<char32_t, Glyph> glyphs;
     const Glyph& glyph(char32_t c) const {
         const auto i = glyphs.find(c);
         return i == glyphs.end() ? glyphs.at(U'?') : i->second;
     }
 public:
-    explicit Font(const std::string& root) : sheet(loadSheet(root + "/font.t3x")) {
-        texture = C2D_SpriteSheetGetImage(sheet.get(), 0).tex;
-        C3D_TexSetFilter(texture, GPU_NEAREST, GPU_NEAREST);
-        std::ifstream in(root + "/font.tsv");
-        unsigned code;
-        int x, y, w;
-        while (in >> code >> x >> y >> w) {
+    explicit Font(const std::string& root) {
+        std::ifstream index(root + "/font-pages.tsv");
+        const bool paged = bool(index);
+        if (!paged) index.open(root + "/font.tsv");
+        for (unsigned code; index >> code;) {
+            size_t page = 0;
+            int x, y, w;
+            if ((paged && !(index >> page)) || !(index >> x >> y >> w) || page > sheets.size())
+                throw std::runtime_error("invalid font index");
             if (x < 0 || y < 0 || x + 20 > 1024 || y + 20 > 512 || w < 1 || w > 20)
                 throw std::runtime_error("invalid glyph bounds");
-            glyphs.emplace(code, Glyph{{20, 20, x / 1024.0f, 1 - y / 512.0f,
-                (x + 20) / 1024.0f, 1 - (y + 20) / 512.0f}, w});
+            if (page == sheets.size()) {
+                const auto file = paged ? "/font-" + std::to_string(page) + ".t3x" : "/font.t3x";
+                sheets.push_back(loadSheet(root + file));
+                auto* texture = C2D_SpriteSheetGetImage(sheets.back().get(), 0).tex;
+                if (!texture || texture->width != 1024 || texture->height != 512)
+                    throw std::runtime_error("invalid font texture");
+                C3D_TexSetFilter(texture, GPU_NEAREST, GPU_NEAREST);
+                textures.push_back(texture);
+            }
+            if (!glyphs.emplace(code, Glyph{{20, 20, x / 1024.0f, 1 - y / 512.0f,
+                (x + 20) / 1024.0f, 1 - (y + 20) / 512.0f}, page, w}).second)
+                throw std::runtime_error("duplicate font glyph");
         }
-        if (!glyphs.count(U'?')) throw std::runtime_error("missing font.tsv");
+        if (!index.eof() || !glyphs.count(U'?')) throw std::runtime_error("missing or invalid font index");
     }
     std::vector<rl::TextLine> wrap(std::string_view text, int width) const {
         return rl::wrap(text, width, [&](char32_t c) { return glyph(c).advance; });
@@ -52,7 +65,7 @@ public:
         C2D_PlainImageTint(&tint, color, 1);
         for (const auto c : text) {
             const auto& g = glyph(c);
-            C2D_DrawImageAt({texture, &g.sub}, x - scale, y, 0.5f, &tint, scale, scale);
+            C2D_DrawImageAt({textures[g.page], &g.sub}, x - scale, y, 0.5f, &tint, scale, scale);
             x += g.advance * scale;
         }
     }
@@ -66,6 +79,7 @@ class StageView {
     struct Layer { const Tile* open; const Tile* closed; float x, y, scale, alpha; int rotation, priority; };
     std::string root;
     std::map<std::string, Tile> tiles;
+    std::map<std::tuple<int, std::string, int>, const Tile*> parts;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> layouts;
     std::map<std::string, Sheet> sheets;
     std::vector<Layer> layers;
@@ -77,7 +91,14 @@ class StageView {
     static constexpr float yOffset = 7.5f;
 
     C2D_Image image(const Tile& tile) {
-        return C2D_SpriteSheetGetImage(sheets.at(tile.sheet).get(), tile.index);
+        const auto result = C2D_SpriteSheetGetImage(sheets.at(tile.sheet).get(), tile.index);
+        if (!result.subtex || result.subtex->width != tile.w || result.subtex->height != tile.h)
+            throw std::runtime_error("texture atlas index does not match crop");
+        return result;
+    }
+    const Tile* part(int character, const char* role, int index = 0) const {
+        const auto found = parts.find({character, role, index});
+        return found == parts.end() ? nullptr : found->second;
     }
     static std::string key(const rl::Bust& b) {
         std::string value = std::to_string(b.character);
@@ -91,6 +112,16 @@ public:
         Tile tile;
         while (images >> id >> tile.sheet >> tile.index >> tile.x >> tile.y >> tile.w >> tile.h)
             tiles.emplace(id, tile);
+        std::ifstream registry(root + "/parts.tsv");
+        if (registry) {
+            int character, index;
+            std::string role;
+            while (registry >> character >> role >> index >> id) {
+                if (!parts.emplace(std::make_tuple(character, role, index), &tiles.at(id)).second)
+                    throw std::runtime_error("duplicate character part");
+            }
+            if (!registry.eof() || parts.empty()) throw std::runtime_error("invalid parts.tsv");
+        }
         std::ifstream busts(root + "/busts.tsv");
         std::string row;
         while (std::getline(busts, row)) {
@@ -99,7 +130,7 @@ public:
             auto& parts = layouts[cols[0]];
             for (size_t n = 1; n < cols.size(); n += 2) parts.emplace_back(cols[n], cols[n + 1]);
         }
-        if (tiles.empty() || layouts.empty()) throw std::runtime_error("missing texture index");
+        if (tiles.empty() || (layouts.empty() && parts.empty())) throw std::runtime_error("missing texture index");
     }
     void set(const rl::Stage& stage, const rl::Event& event, u64 now) {
         // Prior frame may still be reading an atlas we are about to release.
@@ -117,16 +148,29 @@ public:
         for (int slot = 0; slot < static_cast<int>(stage.slots.size()); ++slot) {
             const auto& b = stage.slots[slot];
             if (b.kind != 1) continue;
-            const auto found = layouts.find(key(b));
-            if (found == layouts.end()) continue;
             const int z = b.layer >= 0 ? b.layer : slot == 9 ? 499 : 20 + slot * 20;
-            for (const auto& [open, closed] : found->second) {
-                const auto& tile = tiles.at(open);
-                const auto* other = closed == "-" ? nullptr : &tiles.at(closed);
-                layers.push_back({&tile, other, b.x * scale, yOffset + b.y * scale,
+            const auto push = [&](const Tile* tile, const Tile* other = nullptr) {
+                if (!tile) return;
+                layers.push_back({tile, other, b.x * scale, yOffset + b.y * scale,
                     b.scale / 100.f, b.alpha / 100.f, b.rotation, z});
-                used.insert(tile.sheet);
+                used.insert(tile->sheet);
                 if (other) used.insert(other->sheet);
+            };
+            if (!parts.empty()) {
+                push(part(b.character, "body"));
+                if (b.hasFace) {
+                    push(part(b.character, "brow", b.face[0]));
+                    push(part(b.character, "eye", b.face[1]), part(b.character, "eye", b.face[4]));
+                    push(part(b.character, "mouth", b.face[2]));
+                    push(part(b.character, "color", b.face[3]));
+                }
+                for (int item = 1; item <= 10; ++item)
+                    if (b.items & (1 << item)) push(part(b.character, "item", item - 1));
+            } else {
+                const auto found = layouts.find(key(b));
+                if (found == layouts.end()) continue;
+                for (const auto& [open, closed] : found->second)
+                    push(&tiles.at(open), closed == "-" ? nullptr : &tiles.at(closed));
             }
         }
         std::stable_sort(layers.begin(), layers.end(), [](const Layer& a, const Layer& b) {
@@ -143,10 +187,6 @@ public:
                 C3D_TexSetFilter(texture, GPU_LINEAR, GPU_LINEAR);
                 sheets.emplace(name, std::move(sheet));
             }
-        }
-        for (const auto& layer : layers) {
-            if (image(*layer.open).subtex->width != layer.open->w || image(*layer.open).subtex->height != layer.open->h)
-                throw std::runtime_error("texture atlas index does not match crop");
         }
         color = rgba(stage.red, stage.green, stage.blue);
         wipe = stage.wipe;

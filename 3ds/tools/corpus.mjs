@@ -13,6 +13,32 @@ export function loadScript(name) {
   if (!scripts.has(name)) scripts.set(name, core.parseScenarioScript(name, read(name)));
   return scripts.get(name);
 }
+export function dialogueText(script, { legacy = false } = {}) {
+  const dialogues = new Map();
+  let text = [], active = false, branched = false;
+  for (const node of script.lines) {
+    if (node.type === 'text') text.push(node.raw);
+    if (node.name === 'MesSta') {
+      text = [];
+      active = true;
+      branched = false;
+    }
+    if (active && (/^(Jump|If|Else|EndIf)/.test(node.name ?? '') ||
+        (legacy && node.name === 'L'))) branched = true;
+    if (node.name === 'MesEnd') {
+      if (!branched)
+        dialogues.set(node.lineIndex, core.parseRichText(text.join('@n'), { language: 'ja' }).plainText);
+      text = [];
+      active = false;
+      branched = false;
+    }
+  }
+  return dialogues;
+}
+export function scenarioNames() {
+  return fs.readdirSync(scriptDir)
+    .filter((s) => /^(scenario|extra|gameover)|^(chart_unlock|test)$/.test(s));
+}
 export const chart = new core.ChartEngine({
   language: 'ja',
   charts: core.CHART_IDS.map((id) => core.parseChartTable(id, read(id.toLowerCase()))),

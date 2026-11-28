@@ -7,7 +7,13 @@
 #include <stdexcept>
 
 namespace {
+#ifdef RL_FULL_MEDIA
+const std::string base = "sdmc:/3ds/RagingLoopFull";
+constexpr bool fullMedia = true;
+#else
 const std::string base = "sdmc:/3ds/RagingLoopSample";
+constexpr bool fullMedia = false;
+#endif
 const std::string content = base + "/data";
 constexpr int pageRows = 7;
 constexpr int advanceY = 207;
@@ -44,7 +50,7 @@ class Player {
     void mark(const std::string& message) { notice = message; }
     void show(u64 requested) {
         const auto& e = event();
-        if (!included.count({vm.session.script, vm.session.pc + 1})) {
+        if (!fullMedia && !included.count({vm.session.script, vm.session.pc + 1})) {
             finished = true;
             audio.cancelVoice();
             return;
@@ -78,7 +84,7 @@ class Player {
         if (finished) return;
         if (event().kind == rl::Event::Dialogue && (page + 1) * pageRows < static_cast<int>(pages.size())) {
             ++page;
-        } else if (vm.session.script == "scenario02_victim" && vm.session.pc + 1 == 14721) {
+        } else if (!fullMedia && vm.session.script == "scenario02_victim" && vm.session.pc + 1 == 14721) {
             finished = true;
             audio.cancelVoice();
             saveProgress();
@@ -130,11 +136,13 @@ class Player {
     }
 public:
     explicit Player(uint32_t baseline) : minLinearFree(linearSpaceFree()), initialLinearFree(baseline) {
-        std::ifstream file(content + "/stops.tsv");
-        std::string script;
-        int line;
-        while (file >> script >> line) included.emplace(script, line);
-        if (included.empty()) throw std::runtime_error("missing stops.tsv");
+        if (!fullMedia) {
+            std::ifstream file(content + "/stops.tsv");
+            std::string script;
+            int line;
+            while (file >> script >> line) included.emplace(script, line);
+            if (included.empty()) throw std::runtime_error("missing stops.tsv");
+        }
         const auto existing = slots.progress();
         vm.progress = existing ? *existing : checkpoint.progress().value();
         vm.load(checkpoint.slot(0).value());
@@ -284,6 +292,14 @@ public:
                 hits.push_back({y, y + h, i});
                 y += h + 3;
             }
+        } else if (event().kind == rl::Event::Movie || event().kind == rl::Event::Credits ||
+                   event().kind == rl::Event::Bonus) {
+            const auto& e = event();
+            font.draw(e.kind == rl::Event::Movie ? "影片" : e.kind == rl::Event::Credits ? "制作人员" : "声优感言",
+                      14, 7, muted);
+            font.draw(e.kind == rl::Event::Movie ? e.movie : e.kind == rl::Event::Bonus ? e.bonusScript : "",
+                      14, 52, white);
+            font.draw("按 A 继续", 14, 79, white);
         } else {
             font.draw("演出中", 14, 7, muted);
         }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chart, core, loadScript, local, scriptDir } from './corpus.mjs';
+import { chart, core, dialogueText, loadScript, local, scenarioNames } from './corpus.mjs';
 
 const full = process.argv.includes('--full');
 const output = full ? path.join(local, 'full') : local;
@@ -11,8 +11,7 @@ fs.mkdirSync(dest, { recursive: true });
 const opDef = fs.readFileSync(new URL('../core/ops.def', import.meta.url), 'utf8');
 const ops = new Map([...opDef.matchAll(/^OP\((\w+), "([^"]*)"\)/gm)]
   .map(([, name, schema], index) => [name, { index, schema }]));
-const names = fs.readdirSync(scriptDir).filter((s) => /^(scenario|extra|gameover)|^(chart_unlock|test)$/.test(s));
-const corpus = new Map(names.map((name) => [name, loadScript(name)]));
+const corpus = new Map(scenarioNames().map((name) => [name, loadScript(name)]));
 const gaps = new Map();
 const counts = new Map();
 const sizes = [];
@@ -35,27 +34,8 @@ for (const [name, script] of corpus) {
     }
     return index.get(s);
   };
-  const dialogues = new Map();
-  let text = [], active = false, branched = false;
-  for (const node of script.lines) {
-    if (node.type === 'text') text.push(node.raw);
-    if (node.name === 'MesSta') {
-      text = [];
-      active = true;
-      branched = false;
-    }
-    // A label alone doesn't change which text lines execute. Keep the legacy
-    // sample export identical because its chapter hash identifies saved games.
-    if (active && (/^(Jump|If|Else|EndIf)/.test(node.name ?? '') ||
-        (!full && node.name === 'L'))) branched = true;
-    if (node.name === 'MesEnd') {
-      if (!branched)
-        dialogues.set(node.lineIndex, core.parseRichText(text.join('@n'), { language: 'ja' }).plainText);
-      text = [];
-      active = false;
-      branched = false;
-    }
-  }
+  // Keep the sample chapter hash compatible with its on-device saves.
+  const dialogues = dialogueText(script, { legacy: !full });
 
   function operands(node) {
     const p = node.payload;
