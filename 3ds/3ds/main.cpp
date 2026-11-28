@@ -19,6 +19,12 @@ const std::string content = base + "/data";
 constexpr int pageRows = 7;
 constexpr int advanceY = 207;
 constexpr int listRows = 5, listY = 38, listPitch = 33;
+constexpr int historyBottom = listY + listRows * listPitch, historyHeight = historyBottom - listY;
+constexpr int historyPadding = 6, historyLinePitch = 16, historyGap = 3;
+constexpr float dialogueScale = 14.f / 16.f, dialogueDepth = 0.98f;
+constexpr int dialogueTop = 154, dialogueBottom = 232, portraitWidth = 70;
+constexpr int dialogueX = portraitWidth + 8, dialogueWidth = 400 - dialogueX - 16;
+constexpr int dialoguePitch = 16, upperPageRows = 4;
 
 void box(int x, int y, int w, int h, uint32_t color) {
     C2D_DrawRectSolid(x, y, 0.1f, w, h, color);
@@ -34,6 +40,17 @@ class Player {
     FrontendData ui{content};
     std::set<std::pair<std::string, int>> included;
     std::vector<rl::TextLine> pages;
+    struct HistoryLine { rl::TextLine speaker, text; };
+    struct HistoryPreview {
+        std::array<HistoryLine, 2> lines;
+        bool voiced;
+        int top = 0;
+        int lineCount() const { return lines[1].speaker.empty() && lines[1].text.empty() ? 1 : 2; }
+        int height() const { return 30 + (lineCount() - 1) * historyLinePitch; }
+    };
+    std::vector<HistoryPreview> historyPreviews;
+    std::vector<int> historyStops{0};
+    rl::HistoryEntry historyTail;
     std::vector<std::vector<rl::TextLine>> choices;
     struct Hit { int top, bottom, option; };
     std::vector<Hit> hits;
@@ -41,10 +58,13 @@ class Player {
     uint32_t minLinearFree, initialLinearFree;
     uint32_t applicationPeak = 0;
     int page = 0, selected = 0, saveSlot = 0, chartFocus = 0;
+    int historyOffset = 0, replayedHistory = -1, historyTouchY = -1, historyTouchIndex = -1;
+    float historyScroll = 0, historyDragStart = 0;
+    bool historyDragged = false;
     bool chartOpen = false, finished = false, paused = false;
     enum class Speed { Normal, Auto, Read };
     enum class Menu { Main, NewGame, Chapters, Chart, History, HistoryLine, Endings, Extras, Voices, Gallery, Image, Keys, Key, BonusFilm };
-    struct Panel { Menu menu; int row = 0; std::string value; };
+    struct Panel { Menu menu; int row = 0; std::string value; float scroll = 0; };
     struct Row { std::string name; std::string status; bool enabled = true; };
     std::vector<Panel> panels;
     std::vector<Row> rows;
@@ -59,6 +79,7 @@ class Player {
 
     const rl::Event& event() const { return vm.event; }
     bool fullUi() const { return fullMedia && !ui.chapters.empty(); }
+    int dialogueRows() const { return fullUi() ? upperPageRows : pageRows; }
     bool pausable() const {
         return !finished && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::ChoiceMenu);
     }
@@ -75,10 +96,10 @@ class Player {
     }
     void schedule(u64 now) {
         if (speed == Speed::Auto && !audio.voiceIdle()) { nextAdvance = 0; return; }
-        const size_t remaining = pages.size() > size_t(page * pageRows) ?
-            std::min<size_t>(pageRows, pages.size() - page * pageRows) : 0;
+        const size_t first = page * dialogueRows();
+        const size_t last = std::min(first + dialogueRows(), pages.size());
         size_t letters = 0;
-        for (size_t i = 0; i < remaining; ++i) letters += pages[page * pageRows + i].size();
+        for (size_t i = first; i < last; ++i) letters += pages[i].size();
         const int delay = speed == Speed::Auto ? 450 + 44 * std::min<size_t>(letters, 45) : 55;
         nextAdvance = now + static_cast<u64>(delay) * (SYSCLOCK_ARM11 / 1000);
     }
@@ -112,7 +133,13 @@ class Player {
         stage.set(vm.session.stage, e, now);
         audio.state(vm.session.stage, e, requested, speed != Speed::Read);
         audio.prefetch(vm.nextVoice());
-        if (e.kind == rl::Event::Dialogue) pages = font.wrap(e.text, 288);
+        if (e.kind == rl::Event::Dialogue)
+            pages = font.wrap(e.text, fullUi() ? static_cast<int>(dialogueWidth / dialogueScale) : 288);
+        if (fullUi()) {
+            historyTouchY = -1;
+            replayedHistory = -1;
+            refreshHistory();
+        }
         if (e.kind == rl::Event::ChoiceMenu) {
             for (const auto& o : e.options) choices.push_back(font.wrap(o.text, 230));
         }
@@ -151,7 +178,7 @@ class Player {
     }
     void proceed(u64 now) {
         if (finished) return;
-        if (event().kind == rl::Event::Dialogue && (page + 1) * pageRows < static_cast<int>(pages.size())) {
+        if (event().kind == rl::Event::Dialogue && (page + 1) * dialogueRows() < static_cast<int>(pages.size())) {
             ++page;
             schedule(now);
         } else if (!fullMedia && vm.session.script == "scenario02_victim" && vm.session.pc + 1 == 14721) {
@@ -173,6 +200,7 @@ class Player {
         audio.reset();
         if (fullUi()) {
             panels.clear();
+            resetHistory();
             speed = saved->autoModeLocked ? Speed::Auto : Speed::Normal;
         }
         vm.load(*saved);
@@ -200,6 +228,7 @@ class Player {
     void start(const std::string& script, const std::string& label, u64 now, bool ending = false) {
         audio.reset();
         panels.clear();
+        resetHistory();
         finished = false;
         speed = Speed::Normal;
         vm.start(script, label, ending);
@@ -234,7 +263,105 @@ class Player {
         return vm.progress.flags.count(std::stoi(item.id));
     }
     const rl::HistoryEntry& history(int index) const {
-        return vm.session.history.at(vm.session.history.size() - 1 - index);
+        return vm.session.history.at(index);
+    }
+    int historyLimit() const { return static_cast<int>(historyStops.size()) - 1; }
+    int historyTarget() const { return historyStops[historyLimit() - historyOffset]; }
+    int historyMaxScroll() const { return historyStops.back(); }
+    static void animateScroll(float& current, float target, u64 elapsed) {
+        if (current == target) return;
+        const float seconds = std::min(0.1, elapsed / double(SYSCLOCK_ARM11));
+        current += (target - current) * (1.f - std::exp(-28.f * seconds));
+        if (std::abs(target - current) < 0.3f) current = target;
+    }
+    HistoryPreview previewHistory(int index) const {
+        const auto& entry = history(index);
+        HistoryPreview preview{{}, !entry.voice.empty()};
+        size_t name = rl::utf8(entry.speaker).size();
+        const auto label = entry.speaker.empty() ? entry.text : entry.speaker + "  " + entry.text;
+        const auto lines = font.wrap(label, preview.voiced ? 262 : 300);
+        for (size_t i = 0; i < std::min(lines.size(), preview.lines.size()); ++i) {
+            const size_t split = std::min(name, lines[i].size());
+            preview.lines[i] = {lines[i].substr(0, split), lines[i].substr(split)};
+            name -= split;
+        }
+        return preview;
+    }
+    void resetHistory() {
+        historyOffset = 0;
+        historyScroll = 0;
+        historyPreviews.clear();
+        historyStops.assign(1, 0);
+    }
+    void refreshHistory() {
+        const auto& entries = vm.session.history;
+        if (entries.empty()) { resetHistory(); return; }
+        const auto& tail = entries.back();
+        if (historyPreviews.size() == entries.size()) {
+            if (tail.speaker == historyTail.speaker && tail.text == historyTail.text && tail.voice == historyTail.voice)
+                return;
+            // At capacity, the VM replaces the oldest record with the new line.
+            historyPreviews.erase(historyPreviews.begin());
+        }
+        for (size_t i = historyPreviews.size(); i < entries.size(); ++i) historyPreviews.push_back(previewHistory(i));
+        historyTail = tail;
+        int top = 0;
+        for (auto& row : historyPreviews) {
+            row.top = top;
+            top += row.height() + historyGap;
+        }
+        const int maxScroll = std::max(0, top - historyGap - historyHeight);
+        historyStops.clear();
+        for (const auto& row : historyPreviews) {
+            if (row.top >= maxScroll) break;
+            historyStops.push_back(row.top);
+        }
+        historyStops.push_back(maxScroll);
+        historyOffset = std::min(historyOffset, historyLimit());
+        historyScroll = std::clamp(historyScroll, 0.f, static_cast<float>(maxScroll));
+    }
+    int historyHit(int y, float scroll) const {
+        const int pixel = y - listY + std::lround(scroll);
+        for (int i = 0; i < static_cast<int>(historyPreviews.size()); ++i) {
+            const auto& row = historyPreviews[i];
+            if (pixel >= row.top && pixel < row.top + row.height()) return i;
+        }
+        return -1;
+    }
+    bool updateHistory(u32 keys, u32 held, touchPosition touch, u64 now) {
+        if (keys & (KEY_UP | KEY_DOWN)) {
+            historyOffset = std::clamp(historyOffset + (keys & KEY_UP ? 1 : -1), 0, historyLimit());
+            return true;
+        }
+        if (keys & KEY_TOUCH) {
+            if (touch.px < 12 || touch.px >= 308 || touch.py < listY || touch.py >= historyBottom)
+                return false;
+            historyTouchY = touch.py;
+            historyDragStart = historyScroll;
+            historyTouchIndex = historyHit(touch.py, historyScroll);
+            historyDragged = false;
+            return true;
+        }
+        if (historyTouchY < 0) return false;
+        if (held & KEY_TOUCH) {
+            historyDragged |= std::abs(int(touch.py) - historyTouchY) >= 8;
+            if (historyDragged) {
+                historyScroll = std::clamp(historyDragStart + historyTouchY - touch.py, 0.f,
+                    static_cast<float>(historyMaxScroll()));
+                auto stop = std::lower_bound(historyStops.begin(), historyStops.end(), historyScroll);
+                if (stop != historyStops.begin() && historyScroll - *(stop - 1) < *stop - historyScroll) --stop;
+                historyOffset = historyLimit() - (stop - historyStops.begin());
+            }
+            return true;
+        }
+        historyTouchY = -1;
+        if (!historyDragged && historyTouchIndex >= 0 && historyTouchIndex < static_cast<int>(historyPreviews.size()) &&
+            !history(historyTouchIndex).voice.empty()) {
+            replayedHistory = historyTouchIndex;
+            audio.replayVoice(history(replayedHistory).voice, now);
+            schedule(now);
+        }
+        return true;
     }
     void refresh() {
         rows.clear();
@@ -243,7 +370,7 @@ class Player {
         const auto& p = panels.back();
         switch (p.menu) {
         case Menu::Main:
-            rows = {{"返回剧情", "", !finished}, {"从头开始", ""}, {"流程图", ""}, {"回看", ""},
+            rows = {{"返回剧情", "", !finished}, {"从头开始", ""}, {"流程图", ""}, {"日志", ""},
                     {"存档", "", pausable()}, {"读档", ""}, {"自动播放", speed == Speed::Auto ? "开启" : "关闭", !vm.session.autoModeLocked},
                     {"已读快进", speed == Speed::Read ? "开启" : "关闭", !vm.session.autoModeLocked},
                     {"钥匙", ""}, {"结局一览", ""}, {"番外", ""}, {"声优感言", ""}, {"画廊", ""},
@@ -276,11 +403,7 @@ class Player {
             }
             break;
         case Menu::History:
-            for (int i = 0; i < static_cast<int>(vm.session.history.size()); ++i) {
-                const auto& h = history(i);
-                rows.push_back({(h.speaker.empty() ? "" : h.speaker + "  ") + h.text.substr(0, h.text.find('\n')),
-                    h.voice.empty() ? "" : "语音"});
-            }
+            rows.resize(vm.session.history.size());
             break;
         case Menu::Endings: case Menu::Extras: case Menu::Voices: case Menu::Gallery: case Menu::Keys:
             for (const auto& item : ui.items(group(p.menu))) {
@@ -293,6 +416,7 @@ class Player {
         }
     }
     void push(Menu menu, std::string value = {}) {
+        historyTouchY = -1;
         panels.push_back({menu, 0, std::move(value)});
         refresh();
         if (menu == Menu::Chapters)
@@ -302,6 +426,16 @@ class Player {
             for (int i = 0; i < static_cast<int>(chapterNodes.size()); ++i)
                 if (chapterNodes[i]->script == vm.session.script && chapterNodes[i]->label == vm.session.chart)
                     panels.back().row = i;
+        if (menu == Menu::History && !rows.empty()) {
+            auto& p = panels.back();
+            p.scroll = historyTarget();
+            const int bottom = p.scroll + historyHeight;
+            for (int i = 0; i < static_cast<int>(historyPreviews.size()); ++i) {
+                const auto& row = historyPreviews[i];
+                if (row.top + row.height() > bottom) break;
+                p.row = i;
+            }
+        }
         notice.clear();
     }
     void pop(u64 now) {
@@ -368,6 +502,7 @@ class Player {
             }
             audio.reset();
             panels.clear();
+            resetHistory();
             speed = Speed::Normal;
             finished = false;
             step(now);
@@ -429,6 +564,12 @@ class Player {
         }
         if (menu == Menu::Image) { if (keys & KEY_A) pop(now); return; }
         auto& p = panels.back();
+        if (menu == Menu::History && !historyPreviews.empty() && !(keys & KEY_TOUCH)) {
+            const auto& row = historyPreviews[p.row];
+            const int low = std::max(0, row.top + row.height() - historyHeight);
+            const int high = std::min(row.top, historyMaxScroll());
+            animateScroll(p.scroll, std::clamp(p.scroll, float(low), float(high)), elapsed);
+        }
         if (menu == Menu::HistoryLine || menu == Menu::Key) {
             const int maxPage = std::max(0, static_cast<int>(panelText.size()) - 1) / pageRows;
             if (keys & (KEY_DOWN | KEY_RIGHT)) p.row = std::min(maxPage, p.row + 1);
@@ -451,8 +592,8 @@ class Player {
         if (keys & KEY_A) confirm(now);
         else if ((keys & KEY_TOUCH) && touch.px >= 12 && touch.px < 308 &&
                  touch.py >= listY && touch.py < listY + listRows * listPitch) {
-            const int index = firstRow() + (touch.py - listY) / listPitch;
-            if (index < n) { p.row = index; confirm(now); }
+            const int index = menu == Menu::History ? historyHit(touch.py, p.scroll) : firstRow() + (touch.py - listY) / listPitch;
+            if (index >= 0 && index < n) { p.row = index; confirm(now); }
         }
     }
     std::string panelTitle() const {
@@ -464,11 +605,8 @@ class Player {
         case Menu::Chart:
             for (const auto& chapter : ui.chapters) if (chapter.id == p.value) return chapter.title;
             return "流程图";
-        case Menu::History: return "回看";
-        case Menu::HistoryLine: {
-            const auto& name = history(std::stoi(p.value)).speaker;
-            return name.empty() ? "剧情" : name;
-        }
+        case Menu::History: return "日志";
+        case Menu::HistoryLine: return history(std::stoi(p.value)).speaker;
         case Menu::Endings: return "结局一览";
         case Menu::Extras: return "番外";
         case Menu::Voices: return "声优感言";
@@ -482,6 +620,93 @@ class Player {
             const float y = 183 + i * 22.f - cinemaOffset;
             if (y >= 35 && y < 187) font.draw(cinema[i], 15, y, white);
         }
+    }
+    void drawDialogue(u64 now, uint32_t white, uint32_t muted) {
+        constexpr float panelDepth = 0.93f;
+        constexpr int nameX = 8, nameY = 132, nameWidth = 148, nameHeight = 20;
+        C2D_DrawRectSolid(0, dialogueTop, panelDepth, 400, dialogueBottom - dialogueTop, rgba(12, 18, 28, 202));
+        if (!event().speaker.empty()) {
+            C2D_DrawRectSolid(nameX, nameY, panelDepth, nameWidth, nameHeight, rgba(21, 31, 47, 232));
+            const auto name = font.wrap(event().speaker, static_cast<int>((nameWidth - 12) / dialogueScale)).front();
+            const auto x = nameX + (nameWidth - font.width(name) * dialogueScale) / 2;
+            font.draw(name, x, nameY + 2, white, dialogueScale, dialogueDepth);
+        }
+        stage.drawPortrait(now, portraitWidth, dialogueTop - 5, dialogueBottom);
+        const int first = page * upperPageRows;
+        const int last = std::min(first + upperPageRows, static_cast<int>(pages.size()));
+        const int count = (pages.size() + upperPageRows - 1) / upperPageRows;
+        if (count > 1) {
+            C2D_DrawRectSolid(350, nameY, panelDepth, 42, nameHeight, rgba(21, 31, 47, 232));
+            font.draw(std::to_string(page + 1) + "/" + std::to_string(count), 359, nameY + 2,
+                muted, dialogueScale, dialogueDepth);
+        }
+        for (int i = first; i < last; ++i)
+            font.draw(pages[i], dialogueX, dialogueTop + 6 + (i - first) * dialoguePitch,
+                white, dialogueScale, dialogueDepth);
+    }
+    void drawHistoryRow(const HistoryPreview& row, int y, uint32_t background, uint32_t white,
+                        uint32_t voiceColor) const {
+        constexpr int left = 12, right = 308, radius = 4;
+        constexpr float rowDepth = 0.04f, textDepth = 0.07f;
+        const int height = row.height();
+        C2D_DrawRectSolid(left + radius, y, rowDepth, right - left - 2 * radius, height, background);
+        C2D_DrawRectSolid(left, y + radius, rowDepth, right - left, height - 2 * radius, background);
+        for (const int x : {left + radius, right - radius}) {
+            C2D_DrawCircleSolid(x, y + radius, rowDepth, radius, background);
+            C2D_DrawCircleSolid(x, y + height - radius, rowDepth, radius, background);
+        }
+        for (int i = 0; i < row.lineCount(); ++i) {
+            const auto& line = row.lines[i];
+            constexpr float scale = 0.85f;
+            const int baseline = y + historyPadding + i * historyLinePitch;
+            font.draw(line.speaker, 19, baseline, rgba(143, 206, 241), scale, textDepth);
+            font.draw(line.text, 19 + font.width(line.speaker) * scale, baseline, white, scale, textDepth);
+        }
+        if (row.voiced) {
+            constexpr std::array<int, 7> halfHeights{2, 4, 3, 6, 3, 4, 2};
+            const float center = y + height / 2.f;
+            for (size_t i = 0; i < halfHeights.size(); ++i) {
+                const float x = 271.f + i * 3.f;
+                C2D_DrawLine(x, center - halfHeights[i], voiceColor, x, center + halfHeights[i],
+                    voiceColor, 1.8f, textDepth);
+            }
+        }
+    }
+    void drawHistoryList(float scroll, int selection, uint32_t white, uint32_t muted, uint32_t accent,
+                         uint32_t panel, uint32_t focus) {
+        // Keep the scrolling rows behind the header, footer and the two viewport margins.
+        const auto mask = rgba(15, 21, 30);
+        box(0, 34, 320, listY - 34, mask);
+        box(0, historyBottom, 320, advanceY - historyBottom, mask);
+        const int pixels = std::lround(scroll);
+        for (int i = 0; i < static_cast<int>(historyPreviews.size()); ++i) {
+            const auto& row = historyPreviews[i];
+            const int y = listY + row.top - pixels;
+            if (y >= historyBottom) break;
+            if (y + row.height() <= listY) continue;
+            const bool active = i == selection;
+            drawHistoryRow(row, y, active ? focus : panel, white, active ? accent : muted);
+        }
+    }
+    void drawHistory(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus) {
+        font.draw("日志", 14, 7, white);
+        if (notice.empty() && speed != Speed::Normal)
+            font.draw(speed == Speed::Auto ? "自动" : "快进", 154, 8, accent, 0.83f);
+        if (historyPreviews.empty()) {
+            font.draw("暂无记录", 18, 48, muted);
+            return;
+        }
+        if (historyMaxScroll() > 0) {
+            const int top = std::lround(historyScroll), bottom = top + historyHeight;
+            int first = 0, last = 0;
+            for (const auto& row : historyPreviews) {
+                if (row.top + row.height() <= top) ++first;
+                if (row.top < bottom) ++last;
+            }
+            font.draw(std::to_string(first + 1) + "-" + std::to_string(last) + "/" +
+                std::to_string(historyPreviews.size()), 232, 9, muted, 0.83f);
+        }
+        drawHistoryList(historyScroll, audio.voiceIdle() ? -1 : replayedHistory, white, muted, accent, panel, focus);
     }
     void drawChartMap() const {
         if (chapterNodes.empty()) return;
@@ -528,9 +753,10 @@ class Player {
             }
         }
     }
-    void drawPanel(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus) const {
+    void drawPanel(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus) {
         const auto& p = panels.back();
-        font.draw(font.wrap(panelTitle(), 285).front(), 14, 7, white);
+        font.draw(font.wrap(panelTitle(), 285).front(), 14, 7,
+            p.menu == Menu::HistoryLine ? rgba(143, 206, 241) : white);
         font.draw("B 返回", 10, 215, white, 0.87f);
         if (p.menu == Menu::BonusFilm) {
             drawRoll(white);
@@ -556,6 +782,10 @@ class Player {
         }
         if (p.menu == Menu::Main) font.draw("槽 " + std::to_string(saveSlot + 1), 240, 215, muted, 0.87f);
         else font.draw(std::to_string(p.row + 1) + "/" + std::to_string(rows.size()), 248, 215, muted, 0.87f);
+        if (p.menu == Menu::History) {
+            drawHistoryList(p.scroll, p.row, white, muted, accent, panel, focus);
+            return;
+        }
         const int first = firstRow(), last = std::min(first + listRows, static_cast<int>(rows.size()));
         for (int i = first; i < last; ++i) {
             const auto& row = rows[i];
@@ -608,14 +838,14 @@ public:
             << "\nlinear_min_free_bytes\t" << minLinearFree
             << "\napp_region_used_peak_bytes\t" << applicationPeak << '\n';
     }
-    void update(u32 keys, bool repeatAdvance, u64 now) {
+    void update(u32 keys, u32 held, u32 repeat, u64 now) {
         const auto elapsed = previousFrame ? now - previousFrame : 0;
         maxFrame = std::max(maxFrame, elapsed);
         previousFrame = now;
         audio.tick(now);
         if (paused) return;
         touchPosition touch{};
-        if (keys & KEY_TOUCH) hidTouchRead(&touch);
+        if (held & KEY_TOUCH) hidTouchRead(&touch);
         if (fullUi()) {
             const bool footer = (keys & KEY_TOUCH) && touch.py >= advanceY;
             if (!panels.empty()) { updatePanel(keys, touch, now, elapsed); return; }
@@ -626,12 +856,17 @@ public:
             }
             if ((keys & KEY_START) || (footer && touch.px >= 104 && touch.px < 212)) { push(Menu::Main); return; }
             if ((keys & KEY_SELECT) || (footer && touch.px < 104)) { push(Menu::Chapters); return; }
-            if ((keys & KEY_LEFT) || (footer && touch.px >= 212)) { push(Menu::History); return; }
+            if (keys & KEY_LEFT) { push(Menu::History); return; }
             if ((keys & KEY_RIGHT) && event().kind == rl::Event::Dialogue) {
                 playMode(speed == Speed::Auto ? Speed::Normal : Speed::Auto, now);
                 return;
             }
             if (event().kind == rl::Event::AutoMode) { proceed(now); return; }
+            if (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait) {
+                if (historyTouchY < 0 && !(keys & KEY_TOUCH))
+                    animateScroll(historyScroll, historyTarget(), elapsed);
+                if (updateHistory(keys | (repeat & (KEY_UP | KEY_DOWN)), held, touch, now)) return;
+            }
         } else if (keys & KEY_START) { exit = true; return; }
         const bool chartButton = (keys & KEY_SELECT) ||
             ((keys & KEY_TOUCH) && touch.py >= advanceY && touch.px < 108);
@@ -667,7 +902,8 @@ public:
             const int n = choices.size();
             if (keys & KEY_UP) selected = (selected + n - 1) % n;
             if (keys & KEY_DOWN) selected = (selected + 1) % n;
-            if (keys & KEY_A) choose(selected, now);
+            if ((keys & KEY_A) || (fullUi() && (keys & KEY_TOUCH) && touch.py >= advanceY && touch.px >= 212))
+                choose(selected, now);
             else if ((keys & KEY_TOUCH) && touch.px >= 12 && touch.px < 308) {
                 for (const auto& hit : hits) {
                     if (touch.py >= hit.top && touch.py < hit.bottom) {
@@ -686,8 +922,11 @@ public:
                 if (speed == Speed::Auto && !nextAdvance && audio.voiceIdle()) schedule(now);
                 const bool automatic = fullUi() && event().kind == rl::Event::Dialogue && nextAdvance && now >= nextAdvance &&
                     ((speed == Speed::Auto && audio.voiceIdle()) || (speed == Speed::Read && event().read));
-                const bool repeat = repeatAdvance && (!fullUi() || (event().kind == rl::Event::Dialogue && event().read));
-                if ((keys & KEY_A) || repeat || ((keys & KEY_TOUCH) && touch.py >= 40 && touch.py < advanceY) ||
+                const bool repeatAdvance = (repeat & KEY_A) &&
+                    (!fullUi() || (event().kind == rl::Event::Dialogue && event().read));
+                const bool touchAdvance = (keys & KEY_TOUCH) && (fullUi() ? touch.py >= advanceY && touch.px >= 212
+                    : touch.py >= 40 && touch.py < advanceY);
+                if ((keys & KEY_A) || repeatAdvance || touchAdvance ||
                     (waitUntil && now >= waitUntil) || automatic) proceed(now);
             }
         }
@@ -702,7 +941,11 @@ public:
         C2D_TargetClear(upper, rgba(0, 0, 0));
         C2D_SceneBegin(upper);
         if (!panels.empty() && panels.back().menu == Menu::Chart) drawChartMap();
-        else stage.draw(now);
+        else {
+            const bool dialogue = fullUi() && panels.empty() && !finished && event().kind == rl::Event::Dialogue;
+            stage.draw(now, dialogue);
+            if (dialogue) drawDialogue(now, white, muted);
+        }
         C2D_TargetClear(lower, rgba(15, 21, 30));
         C2D_SceneBegin(lower);
         box(0, 0, 320, 34, panel);
@@ -720,7 +963,9 @@ public:
         if (fullUi()) {
             font.draw("流程图", 10, 215, white, 0.87f);
             font.draw("START 菜单", 116, 215, white, 0.87f);
-            font.draw("回看", 233, 215, white, 0.87f);
+            const auto action = event().kind == rl::Event::ChoiceMenu ? "A 确认" : "A 继续";
+            box(212, advanceY, 108, 33, focus);
+            font.draw(action, 233, 215, white, 0.87f);
         } else {
             font.draw(chartOpen ? "B 返回" : "SELECT 流程图", 10, 215, white, 0.87f);
             font.draw("X 存  Y 读", 116, 215, muted, 0.87f);
@@ -744,6 +989,8 @@ public:
         } else if (finished) {
             font.draw("样段结束", 14, 7, accent);
             font.draw("可打开流程图回看，或读取存档。", 14, 52, white);
+        } else if (fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait)) {
+            drawHistory(white, muted, accent, panel, focus);
         } else if (event().kind == rl::Event::Dialogue) {
             font.draw(event().speaker.empty() ? "剧情" : event().speaker, 14, 7, white);
             if (speed != Speed::Normal) font.draw(speed == Speed::Auto ? "自动" : "快进", 273, 7, accent, 0.83f);
@@ -797,10 +1044,12 @@ public:
             font.draw("演出中", 14, 7, muted);
         }
         if (!notice.empty()) {
-            box(12, 187, 296, 19, panel);
-            font.draw(notice, 16, 187, accent, 0.81f);
+            const bool historyVisible = fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait);
+            box(historyVisible ? 78 : 12, historyVisible ? 7 : 187, historyVisible ? 145 : 296, 19, panel);
+            font.draw(notice, historyVisible ? 82 : 16, historyVisible ? 7 : 187, accent, 0.81f);
         } else if (!audio.available) {
-            font.draw("DSP 未就绪", 15, 187, muted, 0.80f);
+            const bool historyVisible = fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait);
+            font.draw("DSP 未就绪", historyVisible ? 82 : 15, historyVisible ? 8 : 187, muted, 0.80f);
         }
     }
 };
@@ -823,7 +1072,7 @@ int main() {
                 hidScanInput();
                 const auto keys = hidKeysDown();
                 const auto now = svcGetSystemTick();
-                player.update(keys, hidKeysDownRepeat() & KEY_A, now);
+                player.update(keys, hidKeysHeld(), hidKeysDownRepeat(), now);
                 if (player.exiting()) break;
                 if (C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) {
                     player.draw(upper, lower, now);

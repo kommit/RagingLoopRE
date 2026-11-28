@@ -60,23 +60,34 @@ public:
     std::vector<rl::TextLine> wrap(std::string_view text, int width) const {
         return rl::wrap(text, width, [&](char32_t c) { return glyph(c).advance; });
     }
-    void draw(const rl::TextLine& text, float x, float y, uint32_t color, float scale = 1) const {
+    int width(const rl::TextLine& text) const {
+        int pixels = 0;
+        for (const auto c : text) pixels += glyph(c).advance;
+        return pixels;
+    }
+    void draw(const rl::TextLine& text, float x, float y, uint32_t color, float scale = 1, float depth = 0.5f) const {
         C2D_ImageTint tint;
         C2D_PlainImageTint(&tint, color, 1);
         for (const auto c : text) {
             const auto& g = glyph(c);
-            C2D_DrawImageAt({textures[g.page], &g.sub}, x - scale, y, 0.5f, &tint, scale, scale);
+            C2D_DrawImageAt({textures[g.page], &g.sub}, x - scale, y, depth, &tint, scale, scale);
             x += g.advance * scale;
         }
     }
-    void draw(std::string_view text, float x, float y, uint32_t color, float scale = 1) const {
-        draw(rl::utf8(text), x, y, color, scale);
+    void draw(std::string_view text, float x, float y, uint32_t color, float scale = 1, float depth = 0.5f) const {
+        draw(rl::utf8(text), x, y, color, scale, depth);
     }
 };
 
 class StageView {
     struct Tile { std::string sheet; int index, x, y, w, h; };
-    struct Layer { const Tile* open; const Tile* closed; float x, y, scale, alpha; int rotation, priority; };
+    struct Layer {
+        const Tile* open;
+        const Tile* closed;
+        float x, y, scale, alpha;
+        int rotation, priority;
+        bool portrait;
+    };
     struct SpriteEffect { std::string kind, variant; const Tile* tile = nullptr; };
     struct ActiveEffect { int id = -1; u64 start = 0; };
     std::string root;
@@ -99,6 +110,10 @@ class StageView {
         if (!result.subtex || result.subtex->width != tile.w || result.subtex->height != tile.h)
             throw std::runtime_error("texture atlas index does not match crop");
         return result;
+    }
+    static bool blinkAt(u64 now) {
+        const int cycle = (now / (SYSCLOCK_ARM11 / 30)) % 183;
+        return (cycle >= 80 && cycle < 84) || (cycle >= 164 && cycle < 168) || cycle >= 179;
     }
     const Tile* part(int character, const char* role, int index = 0) const {
         const auto found = parts.find({character, role, index});
@@ -208,7 +223,7 @@ public:
             const auto push = [&](const Tile* tile, const Tile* other = nullptr) {
                 if (!tile) return;
                 layers.push_back({tile, other, b.x * scale, yOffset + b.y * scale,
-                    b.scale / 100.f, b.alpha / 100.f, b.rotation, z});
+                    b.scale / 100.f, b.alpha / 100.f, b.rotation, z, slot == 9});
                 used.insert(tile->sheet);
                 if (other) used.insert(other->sheet);
             };
@@ -251,13 +266,51 @@ public:
         duration = event.duration;
         cue = now;
     }
-    void draw(u64 now) {
+    void drawPortrait(u64 now, float right, float top, float bottom) {
+        const bool blink = blinkAt(now);
+        for (const auto& layer : layers) {
+            if (!layer.portrait) continue;
+            const auto& tile = *(blink && layer.closed ? layer.closed : layer.open);
+            const float sx = layer.scale * std::cos(layer.rotation * 0.01745329252f);
+            const float sy = layer.scale;
+            const float x = layer.x + tile.x * sx, y = layer.y + tile.y * sy;
+            const float w = tile.w * sx, h = tile.h * sy;
+            const float x0 = std::max(0.f, std::min(x, x + w)), x1 = std::min(right, std::max(x, x + w));
+            const float y0 = std::max(top, y), y1 = std::min(bottom, y + h);
+            if (x0 >= x1 || y0 >= y1) continue;
+
+            // Clip the atlas quad in screen space while keeping its original UV orientation.
+            auto sprite = image(tile);
+            auto crop = *sprite.subtex;
+            const float u0 = ((w > 0 ? x0 : x1) - x) / w, u1 = ((w > 0 ? x1 : x0) - x) / w;
+            const float v0 = (y0 - y) / h, v1 = (y1 - y) / h;
+            const auto trim = [](float& first, float& last, float begin, float end) {
+                const float delta = last - first;
+                last = first + delta * end;
+                first += delta * begin;
+            };
+            if (Tex3DS_SubTextureRotated(&crop)) {
+                trim(crop.left, crop.right, v0, v1);
+                trim(crop.top, crop.bottom, u0, u1);
+            } else {
+                trim(crop.left, crop.right, u0, u1);
+                trim(crop.top, crop.bottom, v0, v1);
+            }
+            sprite.subtex = &crop;
+            C2D_ImageTint tint;
+            C2D_AlphaImageTint(&tint, layer.alpha);
+            const C2D_DrawParams params{{w > 0 ? x0 : x1, y0, w > 0 ? x1 - x0 : x0 - x1, y1 - y0},
+                {0.f, 0.f}, 0.96f, 0.f};
+            C2D_DrawImage(sprite, &params, &tint);
+        }
+    }
+    void draw(u64 now, bool separatePortrait = false) {
         const double elapsed = (now - cue) / double(SYSCLOCK_ARM11);
         C2D_DrawRectSolid(0, yOffset, 0, 400, 225, color);
         if (background) C2D_DrawImageAt(image(*background), 0, yOffset, 0.1f);
-        const int cycle = (now / (SYSCLOCK_ARM11 / 30)) % 183;
-        const bool blink = (cycle >= 80 && cycle < 84) || (cycle >= 164 && cycle < 168) || cycle >= 179;
+        const bool blink = blinkAt(now);
         for (const auto& layer : layers) {
+            if (separatePortrait && layer.portrait) continue;
             const auto& tile = *(blink && layer.closed ? layer.closed : layer.open);
             C2D_ImageTint tint;
             C2D_AlphaImageTint(&tint, layer.alpha);
