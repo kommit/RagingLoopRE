@@ -316,6 +316,26 @@ export class ScenarioVM {
     this.ended = false;
 
     const resumeTarget = this.sessionState.lastDialogueLineIndex;
+    // Restore `#MesName` / `#MesColor` immediately preceding `#MesSta` since `#MesEnd` clears `speaker`
+    if (
+      resumeTarget > 0 &&
+      resumeTarget < this.currentScript.lines.length &&
+      this.currentScript.lines[resumeTarget]?.type === 'command' &&
+      this.currentScript.lines[resumeTarget].name === 'MesSta'
+    ) {
+      for (let i = resumeTarget - 1; i >= Math.max(0, resumeTarget - 20); i--) {
+        const prev = this.currentScript.lines[i];
+        if (!prev || prev.type !== 'command') continue;
+        if (prev.name === 'MesEnd' || prev.name === 'L' || prev.name === 'Select' || prev.name === 'SelectLimited') {
+          break;
+        }
+        if (prev.payload.kind === 'MesName') {
+          this.sessionState.stage.messageWindow.speaker = prev.payload.speaker;
+          this.sessionState.stage.messageWindow.speakerColorIndex = prev.payload.colorIndex;
+          break;
+        }
+      }
+    }
     this.sessionState.lineIndex = resumeTarget > 0 ? resumeTarget - 1 : -1;
   }
 
@@ -672,18 +692,29 @@ export class ScenarioVM {
 
         this.updateLastMesPreview(richText.plainText);
 
-        const backlogEntry: BacklogEntry = {
-          speaker: displaySpeaker,
-          speakerColorIndex,
-          text: richText.plainText,
-          rawText,
-          voiceId: this.activeVoiceId,
-          charaChannel: this.activeCharaChannel,
-          voiceEffect: stage.soundEffect.voiceGroup,
-        };
-        this.sessionState.backlog.push(backlogEntry);
-        if (this.sessionState.backlog.length > BACKLOG_CAPACITY) {
-          this.sessionState.backlog.shift();
+        if (richText.plainText.trim().length > 0) {
+          const backlogEntry: BacklogEntry = {
+            speaker: displaySpeaker,
+            speakerColorIndex,
+            text: richText.plainText,
+            rawText,
+            voiceId: this.activeVoiceId,
+            charaChannel: this.activeCharaChannel,
+            voiceEffect: stage.soundEffect.voiceGroup,
+          };
+          const prevEntry = this.sessionState.backlog[this.sessionState.backlog.length - 1];
+          const isDuplicateResume =
+            prevEntry !== undefined &&
+            prevEntry.speaker === backlogEntry.speaker &&
+            prevEntry.rawText === backlogEntry.rawText &&
+            prevEntry.voiceId === backlogEntry.voiceId;
+
+          if (!isDuplicateResume) {
+            this.sessionState.backlog.push(backlogEntry);
+            if (this.sessionState.backlog.length > BACKLOG_CAPACITY) {
+              this.sessionState.backlog.shift();
+            }
+          }
         }
 
         // In `MainScene.cs` line 603: `charaName = string.Empty;` after `MesEnd`

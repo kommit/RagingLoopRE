@@ -70,40 +70,67 @@ async function serveStaticWithRange(
 }
 
 export function createRagingLoopAssetPlugin(extractedDir: string): Plugin {
-  let manifestCache: LoadedAudioManifest | null = null;
-  let resourceFileHandle: fsp.FileHandle | null = null;
+  let manifestPromise: Promise<LoadedAudioManifest> | null = null;
+  let resourceFd: number | null = null;
 
-  const ensureManifest = async (): Promise<LoadedAudioManifest> => {
-    if (manifestCache) return manifestCache;
-    const rawManifest = JSON.parse(
-      await fsp.readFile(path.join(extractedDir, 'audio_manifest.json'), 'utf-8'),
-    ) as {
-      resourceFile: string;
-      clips: Record<string, AudioClipManifestEntry>;
-    };
-    const vorbisHeaders = JSON.parse(
-      await fsp.readFile(path.join(extractedDir, 'vorbis_headers.json'), 'utf-8'),
-    ) as Record<string, VorbisHeaderEntry>;
+  const ensureManifest = (): Promise<LoadedAudioManifest> => {
+    if (!manifestPromise) {
+      manifestPromise = (async () => {
+        const rawManifest = JSON.parse(
+          await fsp.readFile(path.join(extractedDir, 'audio_manifest.json'), 'utf-8'),
+        ) as {
+          resourceFile: string;
+          clips: Record<string, AudioClipManifestEntry>;
+        };
+        const vorbisHeaders = JSON.parse(
+          await fsp.readFile(path.join(extractedDir, 'vorbis_headers.json'), 'utf-8'),
+        ) as Record<string, VorbisHeaderEntry>;
 
-    const clipsLowerMap = new Map<string, AudioClipManifestEntry>();
-    for (const [k, entry] of Object.entries(rawManifest.clips)) {
-      clipsLowerMap.set(k.toLowerCase(), entry);
+        const clipsLowerMap = new Map<string, AudioClipManifestEntry>();
+        for (const [k, entry] of Object.entries(rawManifest.clips)) {
+          clipsLowerMap.set(k.toLowerCase(), entry);
+        }
+
+        return {
+          resourceFile: rawManifest.resourceFile,
+          clipsLowerMap,
+          vorbisHeaders,
+        };
+      })();
     }
-
-    manifestCache = {
-      resourceFile: rawManifest.resourceFile,
-      clipsLowerMap,
-      vorbisHeaders,
-    };
-    return manifestCache;
+    return manifestPromise;
   };
 
-  const getResourceHandle = async (resourceFile: string): Promise<fsp.FileHandle> => {
-    if (!resourceFileHandle) {
-      resourceFileHandle = await fsp.open(resourceFile, 'r');
+  const getResourceFd = (resourceFile: string): number => {
+    if (resourceFd === null) {
+      resourceFd = fs.openSync(resourceFile, 'r');
     }
-    return resourceFileHandle;
+    return resourceFd;
   };
+
+  const closeResourceFd = (): void => {
+    if (resourceFd !== null) {
+      try {
+        fs.closeSync(resourceFd);
+      } catch {
+        // Ignore already-closed descriptor
+      }
+      resourceFd = null;
+    }
+  };
+
+  const readPreadSlice = (
+    fd: number,
+    buffer: Buffer,
+    length: number,
+    position: number,
+  ): Promise<number> =>
+    new Promise((resolve, reject) => {
+      fs.read(fd, buffer, 0, length, position, (err, bytesRead) => {
+        if (err) reject(err);
+        else resolve(bytesRead);
+      });
+    });
 
   const createMiddleware = () => {
     return async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
@@ -234,9 +261,9 @@ export function createRagingLoopAssetPlugin(extractedDir: string): Plugin {
             return;
           }
 
-          const fh = await getResourceHandle(manifest.resourceFile);
+          const fd = getResourceFd(manifest.resourceFile);
           const sliceBuf = Buffer.allocUnsafe(clip.packetsSize);
-          const { bytesRead } = await fh.read(sliceBuf, 0, clip.packetsSize, clip.packetsOffset);
+          const bytesRead = await readPreadSlice(fd, sliceBuf, clip.packetsSize, clip.packetsOffset);
           const oggBuffer = reconstructOggFromFsb5Slice(
             sliceBuf.subarray(0, bytesRead),
             clip,
@@ -269,15 +296,14 @@ export function createRagingLoopAssetPlugin(extractedDir: string): Plugin {
     name: 'ragingloop-asset-middleware',
     configureServer(server) {
       server.middlewares.use(createMiddleware());
+      server.httpServer?.once('close', closeResourceFd);
     },
     configurePreviewServer(server) {
       server.middlewares.use(createMiddleware());
+      server.httpServer?.once('close', closeResourceFd);
     },
-    async closeBundle() {
-      if (resourceFileHandle) {
-        await resourceFileHandle.close();
-        resourceFileHandle = null;
-      }
+    closeBundle() {
+      closeResourceFd();
     },
   };
 }
