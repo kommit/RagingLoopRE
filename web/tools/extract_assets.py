@@ -22,12 +22,6 @@ import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_GAME_DATA = Path(
-    os.environ.get(
-        "GAME_DATA_DIR",
-        "/run/media/kommit/DATA/SteamLibrary/steamapps/common/レイジングループ/ragingloop_Data",
-    )
-)
 OUT_DIR = ROOT_DIR / "assets_extracted"
 
 FSB5_FREQUENCIES = {
@@ -253,7 +247,10 @@ def parse_fsb5_header(res_fp, offset: int) -> dict:
 
 
 def main() -> None:
-    game_data = DEFAULT_GAME_DATA
+    game_data_dir = os.environ.get("GAME_DATA_DIR")
+    if not game_data_dir:
+        sys.exit("Set GAME_DATA_DIR to your Steam installation's ragingloop_Data directory")
+    game_data = Path(game_data_dir)
     if not game_data.exists():
         print(f"Error: Steam game data directory not found: {game_data}", file=sys.stderr)
         sys.exit(1)

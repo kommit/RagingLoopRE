@@ -2,7 +2,7 @@
 
 ## 1. 概览与引擎架构
 
-- **Steam 游戏目录**：`/run/media/kommit/DATA/SteamLibrary/steamapps/common/レイジングループ`
+- **Steam 游戏目录示例**：`/path/to/SteamLibrary/steamapps/common/レイジングループ`
 - **引擎版本**：Unity `2018.3.10f1`（32 位 Windows，`StandaloneWindows`）
 - **脚本后端**：**Mono**（非 IL2CPP），代码未混淆、资源未加密
 - **核心存储模式**：“Unity 序列化资产包（`.assets` / `.resource`）+ `StreamingAssets` 明文散文件”混合架构

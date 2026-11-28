@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GAME_DATA_DIR="${GAME_DATA_DIR:-/run/media/kommit/DATA/SteamLibrary/steamapps/common/レイジングループ/ragingloop_Data}"
+: "${GAME_DATA_DIR:?Set GAME_DATA_DIR to the ragingloop_Data directory in your Steam installation}"
 MANAGED_DIR="$GAME_DATA_DIR/Managed"
 DLL_PATH="$MANAGED_DIR/Assembly-CSharp.dll"
 OUT_DIR="$ROOT_DIR/reference_csharp"

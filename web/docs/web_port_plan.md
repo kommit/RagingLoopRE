@@ -8,7 +8,7 @@
 
 - **Web 工程根目录**：仓库内的 `web/`。本文的工程路径以该目录为基准。
 - **前置资源分析文档**：`docs/resource_and_script_analysis.md`
-- **正版 Steam 游戏源目录**：`/run/media/kommit/DATA/SteamLibrary/steamapps/common/レイジングループ/ragingloop_Data`
+- **Steam 游戏数据目录示例**：`/path/to/SteamLibrary/steamapps/common/レイジングループ/ragingloop_Data`
   - **C# 源码参考基准**：`Managed/Assembly-CSharp.dll`（Unity `2018.3.10f1` Mono，未混淆，354 KB；其中 `Plugins/plugin.dll` 经确认为废弃的 `DmmDrm` 空壳，**100% 游戏与脚本解析逻辑均在 `Assembly-CSharp.dll` 中**）
   - **内置脚本与索引包**：`globalgamemanagers`（`ResourceManager` 路径表）+ `resources.assets`（112 个 `TextAsset`、21,575 个 `AudioClip` 元数据、字体与 SpriteStudio Prefab）
   - **音频流包**：`resources.resource`（830.22 MiB，`FSB5` Ogg Vorbis，含 21,499 条语音 + 76 条 BGM/SE）
