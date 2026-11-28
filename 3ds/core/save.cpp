@@ -1,10 +1,10 @@
 #include "save.hpp"
 #include <algorithm>
 #include <cerrno>
-#include <cstdio>
-#include <fstream>
 #include <fcntl.h>
+#include <fstream>
 #include <stdexcept>
+#include <system_error>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -83,31 +83,31 @@ void Saves::write(const std::string& name, const std::string& body) const {
     const auto b = loadGeneration(base + ".1", content);
     const auto n = std::max(a.number, b.number) + 1;
     if (!n) throw std::runtime_error("save generation overflow");
-    const std::string target = base + (a.number > b.number ? ".1" : ".0");
-    const std::string temporary = base + ".tmp";
+    const std::string generation = name + (a.number > b.number ? ".1" : ".0");
+    const std::string target = root + "/" + generation;
     Encoder data{"RLS1" + content};
     data.number(n);
     data.number(body.size());
     data.number(checksum(body) ^ n);
     data.bytes += body;
-    const int file = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (file < 0) throw std::runtime_error("cannot open temporary save");
+    // Reuse only the older generation. A partial overwrite fails the checksum
+    // or length check, while the latest complete generation stays available.
+    const int file = ::open(target.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (file < 0) throw std::system_error(errno, std::generic_category(), "open " + generation);
+    int failure = 0;
     size_t written = 0;
     while (written < data.bytes.size()) {
         const auto count = ::write(file, data.bytes.data() + written, data.bytes.size() - written);
         if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) break;
+        if (count <= 0) {
+            failure = count < 0 ? errno : EIO;
+            break;
+        }
         written += count;
     }
-    bool ok = written == data.bytes.size() && ::fsync(file) == 0;
-    if (::close(file)) ok = false;
-    if (!ok) throw std::runtime_error("cannot flush temporary save");
-    if (std::rename(temporary.c_str(), target.c_str()) != 0) {
-        // Some FAT implementations do not replace an existing destination.
-        if ((errno != EEXIST && errno != EACCES) || std::remove(target.c_str()) ||
-            std::rename(temporary.c_str(), target.c_str()))
-            throw std::runtime_error("cannot commit save");
-    }
+    if (!failure && ::fsync(file) != 0) failure = errno;
+    if (::close(file) != 0 && !failure) failure = errno;
+    if (failure) throw std::system_error(failure, std::generic_category(), "write " + generation);
 }
 std::optional<Progress> Saves::progress() const {
     const auto bytes = read("global");

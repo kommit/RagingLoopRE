@@ -155,6 +155,23 @@ void recover(const rl::Vm& vm, const std::string& dir) {
     if (!restored || restored->flags != old.flags || restored->read != old.read ||
         restored->labels != old.labels || !slot || slot->cmp != vm.session.cmp)
         throw std::runtime_error("previous complete save was not recovered");
+
+    // Reuse both files after a failed save, including a write shorter than
+    // the preceding generation in the same file.
+    disk.progress(newer);
+    disk.slot(0, later);
+    auto shorter = old;
+    shorter.read.clear();
+    disk.progress(shorter);
+    disk.slot(0, vm.capture());
+    if (disk.progress()->read != shorter.read || disk.progress()->flags != shorter.flags ||
+        disk.slot(0)->cmp != vm.session.cmp)
+        throw std::runtime_error("reused save generation did not become current");
+    std::filesystem::resize_file(path + "/global.0", 88);
+    std::filesystem::resize_file(path + "/slot0.0", 88);
+    if (disk.progress()->flags != newer.flags || disk.progress()->read != newer.read ||
+        disk.slot(0)->cmp != later.cmp)
+        throw std::runtime_error("reused save generation did not recover after interruption");
 }
 }
 
