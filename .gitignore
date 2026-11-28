@@ -7,6 +7,8 @@ dist/
 # Local toolchains & virtualenvs
 .venv/
 .tools/
+__pycache__/
+*.pyc
 
 # Extracted proprietary game assets & decompiled C# reference (NEVER commit)
 reference_csharp/
