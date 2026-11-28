@@ -9,7 +9,7 @@ HEADERS := $(wildcard core/*.hpp) core/ops.def
 APP := build/RagingLoopSample
 SD := local/sdmc/3ds/RagingLoopSample
 
-.PHONY: all desktop record data test package clean
+.PHONY: all desktop core-ts record data test test-full package clean
 all: $(APP).3dsx
 
 build:
@@ -34,8 +34,10 @@ desktop: build/replay
 build/replay: desktop/replay.cpp $(wildcard core/*.cpp) $(HEADERS) | build
 	$(CXX) $(CXXFLAGS) -Icore $(filter %.cpp,$^) -o $@
 
-record:
+core-ts:
 	pnpm -C ../web --filter @ragingloop/core build
+
+record: core-ts
 	node tools/record.mjs
 
 data: record
@@ -44,6 +46,12 @@ data: record
 test: data desktop
 	build/replay local/chapters local/trace.tsv local/checkpoint local/desktop-save
 	node tools/record.mjs --verify
+
+test-full: core-ts desktop
+	node tools/export.mjs --full
+	node tools/record-full.mjs
+	build/replay local/full/chapters local/full/trace.tsv --full local/full/desktop-save
+	node tools/record-full.mjs --verify
 
 package: all test
 	DEVKITPRO=$(DEVKITPRO) node tools/media.mjs

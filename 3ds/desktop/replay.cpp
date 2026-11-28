@@ -42,11 +42,11 @@ template<class T> std::string numbers(const T& items) {
     for (int n : items) out.push_back(encode(n));
     return list(out);
 }
-std::string snapshot(const rl::Vm& vm) {
+std::string snapshot(const rl::Vm& vm, bool fullLabels) {
     const auto& s = vm.session;
     const auto& p = vm.progress;
     const auto& e = vm.event;
-    std::vector<std::string> detail, effects, labels, stage, slots;
+    std::vector<std::string> detail, effects, labels, stage, slots, bonuses;
     std::string kind;
     switch (e.kind) {
     case rl::Event::Dialogue:
@@ -72,7 +72,22 @@ std::string snapshot(const rl::Vm& vm) {
         break;
     case rl::Event::End:
         kind = "end";
-        detail = {encode("title")};
+        detail = {encode(e.destination)};
+        break;
+    case rl::Event::Movie:
+        kind = "movie";
+        detail = {encode(e.movie)};
+        break;
+    case rl::Event::Credits:
+        kind = "credits";
+        break;
+    case rl::Event::Bonus:
+        kind = "bonus";
+        detail = {encode(e.bonusScript), encode(e.bonusSpeed), encode(e.voice), encode(e.channel)};
+        break;
+    case rl::Event::AutoMode:
+        kind = "auto_mode";
+        detail = {encode(e.autoModeEnabled)};
         break;
     }
     for (const auto& effect : e.effects) {
@@ -81,7 +96,9 @@ std::string snapshot(const rl::Vm& vm) {
         for (int n : effect.args) item.push_back(encode(n));
         effects.push_back(list(item));
     }
-    for (const auto& [label, level] : p.labels) labels.push_back(array(label, level));
+    if (fullLabels || e.kind == rl::Event::ChoiceMenu || e.kind == rl::Event::End)
+        for (const auto& [label, level] : p.labels) labels.push_back(array(label, level));
+    for (const auto& bonus : p.bonuses) bonuses.push_back(encode(bonus));
     int count = 0;
     for (const auto& entry : p.read) count += entry.second.size();
     const auto& g = s.stage;
@@ -100,7 +117,7 @@ std::string snapshot(const rl::Vm& vm) {
     return list({encode(kind), encode(s.script), encode(s.pc + 1), encode(s.resume + 1),
         encode(s.chart), encode(s.saveLabel), encode(s.date), encode(s.cmp), encode(s.autosave),
         numbers(p.flags), numbers(s.flags), numbers(p.trophies), list(labels), encode(count),
-        list(detail), list(effects), list(stage)});
+        list(detail), list(effects), list(stage), list(bonuses), encode(s.autoModeLocked), encode(s.fromBadEnd)});
 }
 void testLayout() {
     const auto rows = rl::wrap("甲乙丙，丁戊。", 48, [](char32_t) { return 16; });
@@ -143,8 +160,12 @@ void recover(const rl::Vm& vm, const std::string& dir) {
     disk.slot(0, vm.capture());
     auto later = vm.capture();
     ++later.cmp;
+    later.autoModeLocked = true;
+    later.fromBadEnd = true;
     disk.slot(0, later);
-    if (!disk.progress()->flags.count(2001) || disk.slot(0)->cmp != later.cmp)
+    const auto latest = disk.slot(0);
+    if (!disk.progress()->flags.count(2001) || !latest || latest->cmp != later.cmp ||
+        !latest->autoModeLocked || !latest->fromBadEnd)
         throw std::runtime_error("newest save was not selected");
     std::ofstream(path + "/global.tmp") << "interrupted before commit";
     std::ofstream(path + "/slot0.tmp") << "interrupted before commit";
@@ -153,7 +174,8 @@ void recover(const rl::Vm& vm, const std::string& dir) {
     const auto restored = disk.progress();
     const auto slot = disk.slot(0);
     if (!restored || restored->flags != old.flags || restored->read != old.read ||
-        restored->labels != old.labels || !slot || slot->cmp != vm.session.cmp)
+        restored->labels != old.labels || restored->bonuses != old.bonuses ||
+        !slot || slot->cmp != vm.session.cmp)
         throw std::runtime_error("previous complete save was not recovered");
 
     // Reuse both files after a failed save, including a write shorter than
@@ -178,7 +200,7 @@ void recover(const rl::Vm& vm, const std::string& dir) {
 int main(int argc, char** argv) {
     if (argc == 5 && std::string_view(argv[1]) == "--check-ima") return checkIma(argv[2], argv[3], argv[4]);
     if (argc != 5) {
-        std::cerr << "usage: replay CHAPTERS TRACE CHECKPOINT SCRATCH\n";
+        std::cerr << "usage: replay CHAPTERS TRACE CHECKPOINT|--full SCRATCH\n";
         return 2;
     }
     int action = 0;
@@ -188,24 +210,54 @@ int main(int argc, char** argv) {
         std::string scratch = scratchParent + "/run-XXXXXX";
         if (!mkdtemp(scratch.data())) throw std::runtime_error("cannot create replay scratch directory");
         rl::Vm vm(argv[1]);
+        const bool full = std::string_view(argv[3]) == "--full";
         size_t peak = 0;
         rl::Saves saves(scratch, vm.contentId), checkpoint(scratch + "/checkpoint", vm.contentId);
+        std::map<std::string, rl::Session> choiceCheckpoints;
         std::ifstream trace(argv[2]);
         if (!trace) throw std::runtime_error("missing trace");
         std::string row;
         int steps = 0;
+        bool allKeys = false, trueEnding = false;
+        std::set<std::string> extrasCompleted;
         while (std::getline(trace, row)) {
             ++action;
             const auto fields = rl::split(row, '\t');
             const auto& cmd = fields[0];
             const auto number = [&](int i) { return std::stoi(fields.at(i)); };
-            if (cmd == "start") vm.start(fields.at(1), fields.at(2));
+            if (cmd == "start") vm.start(fields.at(1), fields.at(2), fields.size() == 4 && number(3) != 0);
             else if (cmd == "choose") vm.choose(number(1));
             else if (cmd == "locked") {
                 bool refused = false;
                 try { vm.choose(number(1)); }
                 catch (const std::runtime_error& e) { refused = std::string(e.what()) == "choice is locked"; }
                 if (!refused) throw std::runtime_error("expected a locked choice");
+            } else if (cmd == "save-choice") {
+                if (vm.event.kind != rl::Event::ChoiceMenu ||
+                    !choiceCheckpoints.emplace(fields.at(1), vm.capture()).second)
+                    throw std::runtime_error("invalid choice checkpoint");
+            } else if (cmd == "load-choice") {
+                vm.load(choiceCheckpoints.at(fields.at(1)));
+            } else if (cmd == "assert-keys") {
+                int keys = 0;
+                for (int key = 1; key <= 20; ++key) keys += vm.progress.flags.count(key);
+                if (keys != number(1)) throw std::runtime_error("wrong number of keys");
+                allKeys = keys == 20;
+            } else if (cmd == "assert-end") {
+                if (vm.event.kind != rl::Event::End || vm.session.script != fields.at(1) ||
+                    vm.event.destination != fields.at(2) ||
+                    (vm.session.script == "scenario07_last" && !vm.progress.flags.count(71)))
+                    throw std::runtime_error("unexpected ending state");
+                if (vm.event.destination == "title") {
+                    if (vm.session.script == "scenario07_last") trueEnding = true;
+                    if (vm.session.script.rfind("extra", 0) == 0) extrasCompleted.insert(vm.session.script);
+                }
+            } else if (cmd == "secret-mode") {
+                if (number(1)) vm.progress.flags.insert(1025);
+                else vm.progress.flags.erase(1025);
+            } else if (cmd == "assert-label") {
+                if (vm.progress.labels.at(fields.at(1)) != number(2))
+                    throw std::runtime_error("unexpected label read state");
             } else if (cmd == "save") {
                 saves.slot(number(1), vm.capture());
                 saves.progress(vm.progress);
@@ -232,10 +284,10 @@ int main(int argc, char** argv) {
             } else if (cmd == "checkpoint") {
                 checkpoint.progress(vm.progress);
                 checkpoint.slot(0, vm.capture());
-            } else if (cmd == "step") {
+            } else if (cmd == "step" || cmd == "step-full") {
                 vm.step();
                 ++steps;
-                const auto actual = snapshot(vm);
+                const auto actual = snapshot(vm, cmd == "step");
                 const auto& expected = fields.at(1);
                 if (actual != expected) {
                     const auto mismatch = std::mismatch(actual.begin(), actual.end(), expected.begin(), expected.end());
@@ -246,15 +298,21 @@ int main(int argc, char** argv) {
                 }
             } else throw std::runtime_error("unknown action: " + cmd);
         }
+        if (!trace.eof() || !steps || (full && (!allKeys || !trueEnding || extrasCompleted.size() != 5)))
+            throw std::runtime_error("incomplete replay");
         recover(vm, scratch);
         testLayout();
-        std::filesystem::create_directories(argv[3]);
-        for (const std::string name : {"global", "slot0"}) {
-            std::filesystem::copy_file(scratch + "/checkpoint/" + name + ".0",
-                std::string(argv[3]) + "/" + name + ".0", std::filesystem::copy_options::overwrite_existing);
+        if (!full) {
+            std::filesystem::create_directories(argv[3]);
+            for (const std::string name : {"global", "slot0"}) {
+                std::filesystem::copy_file(scratch + "/checkpoint/" + name + ".0",
+                    std::string(argv[3]) + "/" + name + ".0", std::filesystem::copy_options::overwrite_existing);
+            }
         }
         std::filesystem::remove_all(scratch);
-        std::cout << steps << " TS/C++ stops matched, chart C/S reset, slot/global recovery and Chinese wrapping passed, chapter buffer peak "
+        std::cout << steps << " TS/C++ stops matched, "
+                  << (full ? "20 keys, true ending and 5 extras, " : "chart C/S reset, ")
+                  << "slot/global recovery and Chinese wrapping passed, chapter buffer peak "
                   << std::max(peak, vm.chapterPeak) << " bytes\n";
     } catch (const std::exception& error) {
         std::cerr << "Replay action " << action << ": " << error.what() << '\n';

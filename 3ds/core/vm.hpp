@@ -60,12 +60,13 @@ struct Stage {
 struct Session {
     std::string script, chart, saveLabel, date = "none";
     int pc = -1, resume = 0, cmp = 0;
-    bool autosave = false;
+    bool autosave = false, autoModeLocked = false, fromBadEnd = false;
     std::set<int> flags;
     Stage stage;
 };
 struct Progress {
     std::set<int> flags, trophies;
+    std::set<std::string> bonuses;
     std::map<std::string, int> labels;
     std::map<std::string, std::set<int>> read;
 };
@@ -80,10 +81,12 @@ struct Choice {
     std::vector<std::array<int, 2>> keys;
 };
 struct Event {
-    enum Kind { Dialogue, ChoiceMenu, Wait, End } kind = End;
+    enum Kind { Dialogue, ChoiceMenu, Wait, End, Movie, Credits, Bonus, AutoMode } kind = End;
     std::string speaker, text, voice, channel, wait;
+    std::string movie, bonusScript, destination;
+    int bonusSpeed = 0;
     int color = 0, duration = 0, voiceFx = -1;
-    bool read = false, limited = false;
+    bool read = false, limited = false, autoModeEnabled = false;
     std::vector<Choice> options;
     std::vector<Effect> effects;
 };
@@ -111,7 +114,7 @@ public:
     size_t chapterPeak = 0;
     bool clickable(const ChartNode& node) const;
     void activate(const std::string& id, int row, int col);
-    void start(const std::string& script, const std::string& label);
+    void start(const std::string& script, const std::string& label, bool fromBadEnd = false);
     void load(Session saved);
     Session capture() const;
     void choose(int index);

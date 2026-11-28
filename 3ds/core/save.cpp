@@ -126,6 +126,11 @@ std::optional<Progress> Saves::progress() const {
         auto script = d.string();
         p.read.emplace(std::move(script), d.set());
     }
+    // Sample saves end after the read-line map.
+    if (!d.bytes.empty()) {
+        const auto bonuses = d.number();
+        for (uint32_t i = 0; i < bonuses; ++i) p.bonuses.insert(d.string());
+    }
     d.finish();
     return p;
 }
@@ -137,6 +142,10 @@ void Saves::progress(const Progress& p) const {
     for (const auto& [label, level] : p.labels) { e.string(label); e.number(level); }
     e.number(p.read.size());
     for (const auto& [script, lines] : p.read) { e.string(script); e.set(lines); }
+    if (!p.bonuses.empty()) {
+        e.number(p.bonuses.size());
+        for (const auto& bonus : p.bonuses) e.string(bonus);
+    }
     write("global", e.bytes);
 }
 std::optional<Session> Saves::slot(int n) const {
@@ -156,6 +165,12 @@ std::optional<Session> Saves::slot(int n) const {
     s.flags = d.set();
     s.stage.speaker = d.string();
     Stage::fields(s.stage, [&](auto&... ns) { ((ns = static_cast<int32_t>(d.number())), ...); });
+    if (!d.bytes.empty()) {
+        const auto modes = d.number();
+        if (modes > 3) throw std::runtime_error("invalid save session modes");
+        s.autoModeLocked = (modes & 1) != 0;
+        s.fromBadEnd = (modes & 2) != 0;
+    }
     d.finish();
     return s;
 }
@@ -172,6 +187,9 @@ void Saves::slot(int n, const Session& s) const {
     e.set(s.flags);
     e.string(s.stage.speaker);
     Stage::fields(s.stage, [&](const auto&... ns) { (e.number(ns), ...); });
+    if (s.autoModeLocked || s.fromBadEnd) {
+        e.number(unsigned(s.autoModeLocked) | unsigned(s.fromBadEnd) << 1);
+    }
     write("slot" + std::to_string(n), e.bytes);
 }
 }

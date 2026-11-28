@@ -83,8 +83,9 @@ void Vm::jump(int pos) {
     visit(pos);
     session.pc = pos - 1;
 }
-void Vm::start(const std::string& script, const std::string& label) {
+void Vm::start(const std::string& script, const std::string& label, bool fromBadEnd) {
     session = {};
+    session.fromBadEnd = fromBadEnd;
     waiting = ended = wasRead = false;
     voice.clear();
     channel.clear();
@@ -148,6 +149,13 @@ const Event& Vm::step() {
     const auto effect = [&](const char* type, std::initializer_list<int> args = {}, std::string target = {}) {
         event.effects.push_back({type, args, std::move(target)});
     };
+    const auto finish = [&]() -> const Event& {
+        ended = true;
+        stage.slots[0] = {};
+        event.kind = Event::End;
+        event.destination = session.fromBadEnd ? "endlist" : "title";
+        return event;
+    };
     for (int count = 0; count < 100'000; ++count) {
         const int line = ++session.pc;
         if (line == static_cast<int>(chapter.positions.size())) break;
@@ -156,8 +164,14 @@ const Event& Vm::step() {
             const auto a = [&](int n) { return chapter.arg(line, n); };
             const auto str = [&](int n) { return chapter.str(line, n); };
             const auto bust = [&]() -> Bust& { return stage.slots.at(a(0)); };
+            const auto activeBust = [&]() -> Bust* {
+                const int slot = a(0);
+                return slot >= 0 && static_cast<size_t>(slot) < stage.slots.size() && stage.slots[slot].kind
+                    ? &stage.slots[slot] : nullptr;
+            };
             switch (op) {
-            case Op::Text: case Op::EndIf: case Op::Analytics: case Op::Ret: break;
+            case Op::Text: case Op::EndIf: case Op::Analytics: case Op::Ret:
+            case Op::ImgFace: case Op::Flash: break;
             case Op::L: visit(line); session.autosave = true; break;
             case Op::data: session.date = str(0); break;
             case Op::Save: session.autosave = true; break;
@@ -255,6 +269,15 @@ const Event& Vm::step() {
                 if (op == Op::ImgBustAdv) effect("bust_enter", {a(0), a(1), a(4), a(5), a(6)});
                 else bust().rotation = a(4);
                 break;
+            case Op::ImgBust:
+                bust() = {};
+                bust().kind = 1;
+                bust().character = a(1);
+                bust().x = a(2);
+                bust().yAuto = 1;
+                bust().rotation = a(3);
+                break;
+            case Op::ImgBustOff: bust() = {}; break;
             case Op::ImgBustOffAdv:
                 bust() = {};
                 effect("bust_exit", {a(0), a(1), a(2), a(3)});
@@ -278,6 +301,21 @@ const Event& Vm::step() {
                     bust().hasAnim = 1;
                     bust().anim = {a(1), a(2), a(3), a(4)};
                 }
+                break;
+            case Op::MoveTo:
+                if (auto* b = activeBust()) { b->x = a(2); b->y = a(3); }
+                effect("tween_move", {a(0), a(1), a(2), a(3)});
+                break;
+            case Op::FadeTo:
+                if (auto* b = activeBust()) b->alpha = a(3) * 100;
+                effect("tween_fade", {a(0), a(1), a(3)});
+                break;
+            case Op::RotateTo:
+                if (auto* b = activeBust()) b->rotation = a(3);
+                effect("tween_rotate", {a(0), a(1), a(3)});
+                break;
+            case Op::LayerTo:
+                if (auto* b = activeBust()) b->layer = a(1);
                 break;
             case Op::SpriteStudioOn: bust() = {}; bust().kind = 2; bust().sprite = a(1); break;
             case Op::SpriteStudioOff: if (bust().kind == 2) bust() = {}; break;
@@ -314,11 +352,28 @@ const Event& Vm::step() {
             case Op::Se: effect("se_play", {a(0)}); break;
             case Op::Vib: effect("vibrate"); break;
             case Op::Trophy: progress.trophies.insert(a(0)); effect("trophy_unlock", {a(0)}); break;
-            case Op::End:
-                ended = true;
-                stage.slots[0] = {};
-                event.kind = Event::End;
+            case Op::Movie:
+                stage.playing = 0;
+                event.kind = Event::Movie;
+                event.movie = str(0);
                 return event;
+            case Op::Staff:
+                event.kind = Event::Credits;
+                return event;
+            case Op::Bonus:
+                event.kind = Event::Bonus;
+                event.bonusScript = str(0);
+                event.bonusSpeed = a(1);
+                event.voice = str(2);
+                event.channel = str(3);
+                if (!event.bonusScript.empty()) progress.bonuses.insert(event.bonusScript);
+                return event;
+            case Op::FlagMesAuto:
+                session.autoModeLocked = a(0) != 0;
+                event.kind = Event::AutoMode;
+                event.autoModeEnabled = session.autoModeLocked;
+                return event;
+            case Op::End: return finish();
             case Op::Unsupported: throw std::runtime_error("unsupported #" + str(0));
             case Op::Count: throw std::runtime_error("invalid opcode");
             }
@@ -328,9 +383,6 @@ const Event& Vm::step() {
     }
     if (session.pc != static_cast<int>(chapter.positions.size()))
         throw std::runtime_error(session.script + ":" + std::to_string(session.pc + 1) + " instruction limit exceeded");
-    ended = true;
-    stage.slots[0] = {};
-    event.kind = Event::End;
-    return event;
+    return finish();
 }
 }

@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { chart, core, loadScript, local, scriptDir } from './corpus.mjs';
 
-const dest = path.join(local, 'chapters');
+const full = process.argv.includes('--full');
+const output = full ? path.join(local, 'full') : local;
+const dest = path.join(output, 'chapters');
 fs.mkdirSync(dest, { recursive: true });
 const opDef = fs.readFileSync(new URL('../core/ops.def', import.meta.url), 'utf8');
 const ops = new Map([...opDef.matchAll(/^OP\((\w+), "([^"]*)"\)/gm)]
@@ -12,6 +14,7 @@ const ops = new Map([...opDef.matchAll(/^OP\((\w+), "([^"]*)"\)/gm)]
 const names = fs.readdirSync(scriptDir).filter((s) => /^(scenario|extra|gameover)|^(chart_unlock|test)$/.test(s));
 const corpus = new Map(names.map((name) => [name, loadScript(name)]));
 const gaps = new Map();
+const counts = new Map();
 const sizes = [];
 const digest = crypto.createHash('sha256');
 
@@ -41,7 +44,10 @@ for (const [name, script] of corpus) {
       active = true;
       branched = false;
     }
-    if (active && /^(Jump|If|Else|EndIf|L$)/.test(node.name ?? '')) branched = true;
+    // A label alone doesn't change which text lines execute. Keep the legacy
+    // sample export identical because its chapter hash identifies saved games.
+    if (active && (/^(Jump|If|Else|EndIf)/.test(node.name ?? '') ||
+        (!full && node.name === 'L'))) branched = true;
     if (node.name === 'MesEnd') {
       if (!branched)
         dialogues.set(node.lineIndex, core.parseRichText(text.join('@n'), { language: 'ja' }).plainText);
@@ -78,7 +84,10 @@ for (const [name, script] of corpus) {
         if (!dialogues.has(line)) throw new Error(`${name}:${line + 1} unmatched MesEnd`);
         return [dialogues.get(line)];
       case 'Analytics':
+      case 'ImgFace':
+      case 'Flash':
       case 'Ret': return [];
+      case 'FlagMesAuto': return [+p.enabled];
       case 'Bgm': return [p.bgmId ?? -1];
       default: return Object.values(p).slice(1);
     }
@@ -86,9 +95,12 @@ for (const [name, script] of corpus) {
   const instructions = script.lines.map((node) => {
     if (node.type === 'text') return Buffer.of(ops.get('Text').index);
     let op = node.name;
+    counts.set(op, (counts.get(op) ?? 0) + 1);
     let args;
-    if (!ops.has(op) || (op === 'MesEnd' && !dialogues.has(node.lineIndex))) {
+    if (!ops.has(op) || (!full && ops.get(op).index > ops.get('Unsupported').index) ||
+        (op === 'MesEnd' && !dialogues.has(node.lineIndex))) {
       const unsupported = op === 'MesEnd' ? 'MesEnd (non-linear text)' : op;
+      if (full) throw new Error(`${name}:${node.lineIndex + 1} unsupported #${unsupported}`);
       gaps.set(unsupported, (gaps.get(unsupported) ?? 0) + 1);
       args = [unsupported];
       op = 'Unsupported';
@@ -124,7 +136,8 @@ fs.writeFileSync(path.join(dest, 'content.id'), digest.update(chartRows).digest(
 const report = {
   chapters: sizes.sort((a, b) => b[1] - a[1]),
   unsupported: Object.fromEntries([...gaps].sort()),
-  executed: JSON.parse(fs.readFileSync(path.join(local, 'route.json'), 'utf8')).ops,
+  commands: Object.fromEntries([...counts].sort()),
+  ...(full ? {} : { executed: JSON.parse(fs.readFileSync(path.join(local, 'route.json'), 'utf8')).ops }),
 };
-fs.writeFileSync(path.join(local, 'coverage.json'), JSON.stringify(report, null, 2) + '\n');
-console.log(`${sizes.length} chapters, largest ${sizes[0].join(': ')} bytes, gaps ${[...gaps.keys()].sort().join(', ')}`);
+fs.writeFileSync(path.join(output, 'coverage.json'), JSON.stringify(report, null, 2) + '\n');
+console.log(`${sizes.length} chapters, ${counts.size} command kinds, largest ${sizes[0].join(': ')} bytes, gaps ${gaps.size}`);

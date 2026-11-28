@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { chart, core, loadScript, local, newVm } from './corpus.mjs';
+import { traceSnapshot } from './snapshot.mjs';
 
 const trace = [];
 const media = [];
@@ -13,7 +14,6 @@ let event;
 let sample = false;
 let progress;
 let stepCount = 0;
-const sorted = (set) => [...set].sort((a, b) => a - b);
 const mark = (note) => summary.push({ note, step: stepCount, script: vm.sessionState.scriptName,
   line: vm.sessionState.lineIndex + 1, label: vm.sessionState.lastChartLabel });
 
@@ -27,51 +27,11 @@ function watchCommands() {
 }
 watchCommands();
 
-function stageProjection(stage) {
-  return [stage.bgResourceId ?? -1, ...stage.bgColor, stage.wipe.state === 'out' ? 1 : 0,
-    stage.wipe.colorType, stage.wipe.durationFrames, stage.bgmId ?? -1, +stage.bgmPlaying,
-    stage.bgmVolumeMultiplier, stage.soundEffect.bgmGroup, stage.soundEffect.seGroup,
-    stage.soundEffect.voiceGroup, stage.quake.continuousIntensity,
-    stage.messageWindow.windowStyle, stage.messageWindow.messageType, stage.messageWindow.baseColorIndex,
-    +stage.messageWindow.secretBox, stage.slots.filter((s) => s.active).map((s) => [
-      s.slot, s.kind, s.charId ?? -1, s.spriteStudioId ?? -1, s.x, s.y, +s.yAuto, s.rotation,
-      s.scalePercent, s.alphaPercent, s.zOrderOverride ?? -1,
-      s.face ? Object.values(s.face) : [], s.items.reduce((mask, item, i) => mask | (+item << i), 0),
-      s.anim ? Object.values(s.anim) : [],
-    ])];
-}
-
 function step() {
   event = vm.step();
   stepCount++;
   const s = vm.sessionState;
-  const g = vm.globalState;
-  const effects = event.effects.map((effect) => Object.values(effect));
-  let detail;
-  switch (event.kind) {
-    case 'dialogue':
-      detail = [event.displaySpeaker, event.richText.plainText, event.voiceId ?? '',
-        event.charaChannel ?? '', +event.alreadyRead, event.speakerColorIndex, event.voiceEffect];
-      break;
-    case 'choice':
-      detail = [+event.limited, event.options.map((o) => [o.displayText, o.conditionRaw,
-        +o.locked, +o.hasDoneBadge, o.keyBadges.map((b) => [b.keyId, +b.held])])];
-      break;
-    case 'wait':
-      detail = [event.waitKind, event.durationUnits, event.colorType ?? -1];
-      break;
-    case 'end':
-      detail = [event.destination];
-      break;
-    default:
-      throw new Error('Unexpected stop ' + event.kind);
-  }
-  trace.push(['step', JSON.stringify([event.kind, s.scriptName, s.lineIndex + 1,
-    s.lastDialogueLineIndex + 1, s.lastChartLabel, s.lastSaveLabel, s.date, s.cmpRegister,
-    +s.autoSavePending, sorted(g.globalFlags), sorted(s.localFlags), sorted(g.unlockedTrophies),
-    [...g.readLabels].sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b))),
-    [...g.readLines.values()].reduce((sum, lines) => sum + lines.size, 0), detail, effects,
-    stageProjection(s.stage)])]);
+  trace.push(['step', traceSnapshot(vm, event)]);
   if (sample) media.push({ script: s.scriptName, line: s.lineIndex + 1, stage: s.stage,
     text: event.kind === 'dialogue' ? [event.displaySpeaker, event.richText.plainText] :
       event.kind === 'choice' ? event.options.map((o) => o.displayText) : [],
