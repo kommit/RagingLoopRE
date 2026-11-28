@@ -120,31 +120,57 @@ export function DialogueLayer(props: ActiveDialogueViewProps) {
     );
   }, [dialogue, globalState.settings.messageSpeed, speedMode]);
 
-  const [visibleGlyphs, setVisibleGlyphs] = useState(0);
+  const maxScheduleFrames =
+    schedule.cumulativeFrames[schedule.cumulativeFrames.length - 1] ?? 0;
+  const instantComplete =
+    !dialogue || schedule.totalGlyphs === 0 || maxScheduleFrames === 0 || speedMode === 'skip';
+
+  const [glyphProgress, setGlyphProgress] = useState<{
+    forDialogue: ActiveDialogueViewProps['dialogue'];
+    count: number;
+  }>(() => ({
+    forDialogue: dialogue,
+    count: instantComplete ? schedule.totalGlyphs : 0,
+  }));
+
+  // Synchronously derive visible glyph count during render so a newly arrived `dialogue`
+  // NEVER paints even 1 frame with the previous line's glyph count before `useEffect` runs.
+  const visibleGlyphs =
+    glyphProgress.forDialogue === dialogue
+      ? instantComplete
+        ? schedule.totalGlyphs
+        : glyphProgress.count
+      : instantComplete
+        ? schedule.totalGlyphs
+        : 0;
+
   const completedRef = useRef(false);
+  const onTypewriterCompleteRef = useRef(onTypewriterComplete);
+  onTypewriterCompleteRef.current = onTypewriterComplete;
   const lastSkipSignalRef = useRef(skipTypewriterSignal);
 
   useEffect(() => {
     if (!dialogue) {
-      setVisibleGlyphs(0);
+      setGlyphProgress({ forDialogue: null, count: 0 });
       completedRef.current = true;
       return;
     }
-    const maxFrames =
-      schedule.cumulativeFrames[schedule.cumulativeFrames.length - 1] ?? 0;
-    if (schedule.totalGlyphs === 0 || maxFrames === 0 || speedMode === 'skip') {
-      setVisibleGlyphs(schedule.totalGlyphs);
+    if (instantComplete) {
+      setGlyphProgress({ forDialogue: dialogue, count: schedule.totalGlyphs });
       completedRef.current = true;
-      onTypewriterComplete?.();
+      onTypewriterCompleteRef.current?.();
       return;
     }
 
-    setVisibleGlyphs(0);
+    setGlyphProgress({ forDialogue: dialogue, count: 0 });
     completedRef.current = false;
     const startMs = performance.now();
     let rafId = 0;
 
     const tick = (now: number) => {
+      // A manual reveal can complete the line while this frame is pending.
+      if (completedRef.current) return;
+
       const elapsedFrames = ((now - startMs) / 1000) * 60;
       let count = 0;
       while (
@@ -153,12 +179,10 @@ export function DialogueLayer(props: ActiveDialogueViewProps) {
       ) {
         count++;
       }
-      setVisibleGlyphs(count);
+      setGlyphProgress({ forDialogue: dialogue, count });
       if (count >= schedule.totalGlyphs) {
-        if (!completedRef.current) {
-          completedRef.current = true;
-          onTypewriterComplete?.();
-        }
+        completedRef.current = true;
+        onTypewriterCompleteRef.current?.();
       } else {
         rafId = requestAnimationFrame(tick);
       }
@@ -166,18 +190,18 @@ export function DialogueLayer(props: ActiveDialogueViewProps) {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [dialogue, schedule, speedMode, onTypewriterComplete]);
+  }, [dialogue, schedule, instantComplete]);
 
   useEffect(() => {
     if (skipTypewriterSignal !== lastSkipSignalRef.current) {
       lastSkipSignalRef.current = skipTypewriterSignal;
-      if (!completedRef.current) {
-        setVisibleGlyphs(schedule.totalGlyphs);
+      if (dialogue && !completedRef.current) {
+        setGlyphProgress({ forDialogue: dialogue, count: schedule.totalGlyphs });
         completedRef.current = true;
-        onTypewriterComplete?.();
+        onTypewriterCompleteRef.current?.();
       }
     }
-  }, [skipTypewriterSignal, schedule.totalGlyphs, onTypewriterComplete]);
+  }, [skipTypewriterSignal, dialogue, schedule.totalGlyphs]);
 
   const handleStageClick = () => {
     if (choice) return;
@@ -185,10 +209,10 @@ export function DialogueLayer(props: ActiveDialogueViewProps) {
       onToggleHide();
       return;
     }
-    if (!completedRef.current && visibleGlyphs < schedule.totalGlyphs) {
-      setVisibleGlyphs(schedule.totalGlyphs);
+    if (dialogue && !completedRef.current && visibleGlyphs < schedule.totalGlyphs) {
+      setGlyphProgress({ forDialogue: dialogue, count: schedule.totalGlyphs });
       completedRef.current = true;
-      onTypewriterComplete?.();
+      onTypewriterCompleteRef.current?.();
       return;
     }
     onAdvanceOrComplete();
@@ -209,14 +233,14 @@ export function DialogueLayer(props: ActiveDialogueViewProps) {
     const elements: React.ReactNode[] = [];
 
     dialogue.richText.nodes.forEach((node, idx) => {
-      if (node.type === 'newline') {
-        elements.push(<br key={`br-${idx}`} />);
-        return;
-      }
       if (node.type === 'wait' || node.type === 'speed') {
         return;
       }
       if (remaining <= 0) return;
+      if (node.type === 'newline') {
+        elements.push(<br key={`br-${idx}`} />);
+        return;
+      }
 
       if (node.type === 'text') {
         const sliceLen = Math.min(remaining, node.text.length);

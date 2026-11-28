@@ -261,6 +261,12 @@ export function App() {
 
       switch (ev.kind) {
         case 'dialogue': {
+          await syncStageAndPreload(!skipping);
+          rendererRef.current?.setUiOptions({
+            opacitySetting: globalStateRef.current.settings.opacity,
+            hidden: false,
+            hasSpeaker: Boolean(ev.displaySpeaker),
+          });
           setChoiceState(null);
           typewriterDoneRef.current = false;
           setDialogueState({
@@ -274,12 +280,6 @@ export function App() {
             baseColorIndex: ev.baseColorIndex,
             secretBox: ev.secretBox,
           });
-          rendererRef.current?.setUiOptions({
-            opacitySetting: globalStateRef.current.settings.opacity,
-            hidden: false,
-            hasSpeaker: Boolean(ev.displaySpeaker),
-          });
-          await syncStageAndPreload(!skipping);
 
           if (ev.autoSaveTriggered) {
             const snap = vm.captureSaveSlot(AUTO_SAVE_SLOT);
