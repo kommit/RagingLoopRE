@@ -1,0 +1,21 @@
+{
+  "name": "raging-loop-rev",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "pnpm -r build",
+    "test": "pnpm --filter @ragingloop/core test",
+    "test:all": "pnpm -r test",
+    "lint": "eslint \"packages/*/src/**/*.{ts,tsx}\"",
+    "typecheck": "pnpm -r typecheck",
+    "dev": "pnpm --filter @ragingloop/web dev"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.21.0",
+    "@types/node": "^22.13.5",
+    "eslint": "^9.21.0",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.25.0",
+    "vitest": "^3.0.7"
+  }
+}

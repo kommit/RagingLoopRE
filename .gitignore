@@ -1,0 +1,18 @@
+# Dependencies & build outputs
+node_modules/
+.pnpm-store/
+dist/
+*.tsbuildinfo
+
+# Local toolchains & virtualenvs
+.venv/
+.tools/
+
+# Extracted proprietary game assets & decompiled C# reference (NEVER commit)
+reference_csharp/
+assets_extracted/
+
+# Test / coverage / OS artifacts
+coverage/
+.DS_Store
+*.log
