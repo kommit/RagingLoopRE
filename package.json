@@ -6,7 +6,7 @@
     "build": "pnpm -r build",
     "test": "pnpm --filter @ragingloop/core test",
     "test:all": "pnpm -r test",
-    "lint": "eslint \"packages/*/src/**/*.{ts,tsx}\"",
+    "lint": "eslint \"packages/*/src/**/*.{ts,tsx}\" \"packages/web/server/**/*.ts\"",
     "typecheck": "pnpm -r typecheck",
     "dev": "pnpm --filter @ragingloop/web dev"
   },
