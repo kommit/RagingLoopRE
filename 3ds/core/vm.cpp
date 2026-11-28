@@ -39,7 +39,8 @@ Vm::Vm(const std::string& dir) : directory(dir) {
     std::string line;
     while (std::getline(chart, line)) {
         const auto cols = split(line, '\t');
-        if (cols.size() < 5 || cols.size() % 2 == 0) throw std::runtime_error("invalid chart.tsv");
+        if (cols.size() < 5 || cols.size() % 2 == 0 || cols[3].empty())
+            throw std::runtime_error("invalid chart.tsv");
         ChartNode node{cols[0], cols[3], cols[4], std::stoi(cols[1]), std::stoi(cols[2]), {}};
         for (size_t i = 5; i < cols.size(); i += 2) node.badges.emplace_back(cols[i], std::stoi(cols[i + 1]));
         nodes.push_back(std::move(node));
@@ -56,12 +57,16 @@ void Vm::open(const std::string& script) {
     }
     session.script = script;
 }
-bool Vm::clickable(const ChartNode& node) const { return progress.labels.count(node.label) != 0; }
-void Vm::activate(const std::string& id, int row, int col) {
+bool Vm::clickable(const ChartNode& node) const {
+    const auto found = progress.labels.find(node.label);
+    return node.script != "-" && found != progress.labels.end() && found->second > 0;
+}
+std::string Vm::activate(const std::string& id, int row, int col) {
     for (const auto& node : nodes) {
         if (node.chart == id && node.row == row && node.col == col && clickable(node)) {
+            if (node.script.front() == '@') return node.script.substr(1);
             start(node.script, node.label);
-            return;
+            return {};
         }
     }
     throw std::runtime_error("chart node is locked or missing");
@@ -228,6 +233,11 @@ const Event& Vm::step() {
                 channel.clear();
                 event.voiceFx = stage.voiceFx;
                 event.read = wasRead;
+                if (session.history.empty() || session.history.back().speaker != event.speaker ||
+                    session.history.back().text != event.text || session.history.back().voice != event.voice) {
+                    if (session.history.size() == historyCapacity) session.history.erase(session.history.begin());
+                    session.history.push_back({event.speaker, event.text, event.voice});
+                }
                 if (session.autosave) effect("auto_save_requested");
                 session.autosave = false;
                 return event;

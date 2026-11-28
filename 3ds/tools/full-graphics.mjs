@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chart, core, dialogueText, extracted, loadScript, local, read, scenarioNames } from './corpus.mjs';
+import { frontendRows } from './frontend.mjs';
 
 const codeDir = fileURLToPath(new URL('../', import.meta.url));
 const streaming = path.join(extracted, 'streaming');
@@ -28,6 +29,12 @@ const resolve = (asset) => core.getStreamingImageCandidates(asset, 'ja').map((ca
   byLower.get(candidate.toLowerCase())).find(Boolean);
 
 const registry = core.parseResourceDef(read('resourcedef'));
+const spriteEffects = [...registry.spriteStudios].map(([id, asset]) => {
+  const desc = core.describeSpriteStudioAsset(id, asset);
+  const tile = desc.fallbackUiImage ? resolve(desc.fallbackUiImage) : '-';
+  assert(desc.effectKind !== 'unknown' && tile, 'Missing stage effect ' + asset);
+  return [id, desc.effectKind, desc.variant, tile].join('\t');
+});
 const missing = [];
 const aliases = [];
 const backgrounds = new Set();
@@ -119,8 +126,11 @@ for (const name of bonuses)
   for (const entry of core.parseCreditOrBonus(fs.readFileSync(path.join(bonusesPath, name), 'utf8')))
     glyphs(entry.text, name);
 glyphs(JSON.stringify(core.LOCALIZED_STRINGS.ja), 'localized UI');
-const mainSource = fs.readFileSync(path.join(codeDir, '3ds/main.cpp'), 'utf8');
-glyphs([...mainSource].filter((c) => c.codePointAt(0) > 127).join(''), '3DS UI');
+for (const row of frontendRows()) glyphs(row.join(''), 'frontend data');
+for (const source of fs.readdirSync(path.join(codeDir, '3ds')).filter((name) => /\.(cpp|hpp)$/.test(name))) {
+  const cpp = fs.readFileSync(path.join(codeDir, '3ds', source), 'utf8');
+  glyphs([...cpp].filter((c) => c.codePointAt(0) > 127).join(''), '3DS UI');
+}
 glyphs(Array.from({ length: 95 }, (_, i) => String.fromCharCode(i + 32)).join(''), 'ASCII UI');
 
 try {
@@ -163,6 +173,7 @@ try {
   assert.equal(rows.size, images.size);
   fs.appendFileSync(imageIndex, aliases.map(([id, key]) => [id, rows.get(key)].join('\t')).join('\n') + '\n');
   fs.writeFileSync(path.join(output, 'parts.tsv'), parts.map((row) => row.join('\t')).join('\n') + '\n');
+  fs.writeFileSync(path.join(output, 'effects.tsv'), spriteEffects.join('\n') + '\n');
   fs.writeFileSync(path.join(output, 'image-sources.tsv'), [
     ...[...byPath].map(([source, key]) => [key, source]), ...embedded,
   ].map((row) => row.join('\t')).join('\n') + '\n');

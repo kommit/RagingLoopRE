@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { core, extracted, loadScript, local, read, scenarioNames } from './corpus.mjs';
+import { writeFrontend } from './frontend.mjs';
 
 const root = path.join(local, 'full');
 const audioDir = path.join(root, 'audio');
@@ -66,6 +67,10 @@ for (const script of scenarioNames()) {
 assert.deepEqual(missingAudio, [], 'Unresolved scenario audio');
 
 const tiles = new Map(tsv(graphicsDir, 'images.tsv').map(([id, sheet]) => [id, sheet]));
+const stageEffects = new Map(tsv(graphicsDir, 'effects.tsv').map(([id, kind, variant, image]) => {
+  assert(image === '-' || tiles.has(image), 'Stage effect points at missing image ' + image);
+  return [Number(id), image === '-' ? null : tiles.get(image)];
+}));
 const parts = new Map(tsv(graphicsDir, 'parts.tsv').map(([id, role, index, image]) => {
   assert(tiles.has(image), 'Character part points at missing image ' + image);
   return [[id, role, index].join(':'), tiles.get(image)];
@@ -101,6 +106,11 @@ for await (const row of createInterface({ input: trace, crlfDelay: Infinity })) 
     sheets.add(bg);
   }
   for (const slot of stage.at(-1)) {
+    if (slot[1] === 'spritestudio') {
+      assert(stageEffects.has(slot[3]), `${at} missing stage effect ${slot[3]}`);
+      const sheet = stageEffects.get(slot[3]);
+      if (sheet) sheets.add(sheet);
+    }
     if (slot[1] !== 'bust') continue;
     const character = slot[2];
     const add = (role, index = 0) => {
@@ -132,6 +142,7 @@ try {
   const app = path.join(work, '3ds/RagingLoopFull');
   const data = path.join(app, 'data');
   fs.mkdirSync(data, { recursive: true });
+  writeFrontend(data, clips);
   for (const file of fs.readdirSync(graphicsDir)) {
     if (!file.endsWith('.json')) fs.copyFileSync(path.join(graphicsDir, file), path.join(data, file));
   }

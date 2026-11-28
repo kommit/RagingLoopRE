@@ -77,11 +77,15 @@ public:
 class StageView {
     struct Tile { std::string sheet; int index, x, y, w, h; };
     struct Layer { const Tile* open; const Tile* closed; float x, y, scale, alpha; int rotation, priority; };
+    struct SpriteEffect { std::string kind, variant; const Tile* tile = nullptr; };
+    struct ActiveEffect { int id = -1; u64 start = 0; };
     std::string root;
     std::map<std::string, Tile> tiles;
     std::map<std::tuple<int, std::string, int>, const Tile*> parts;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> layouts;
     std::map<std::string, Sheet> sheets;
+    std::map<int, SpriteEffect> effects;
+    std::array<ActiveEffect, 10> activeEffects{};
     std::vector<Layer> layers;
     const Tile* background = nullptr;
     u64 cue = 0;
@@ -104,6 +108,43 @@ class StageView {
         std::string value = std::to_string(b.character);
         if (b.hasFace) for (int n : b.face) value += ":" + std::to_string(n);
         return value + ":" + std::to_string(b.items);
+    }
+    void drawEffects(u64 now) {
+        for (const auto& active : activeEffects) {
+            if (active.id < 0) continue;
+            const auto& effect = effects.at(active.id);
+            const float t = (now - active.start) / double(SYSCLOCK_ARM11);
+            if (effect.tile) {
+                const auto& tile = *effect.tile;
+                C2D_ImageTint tint;
+                const float stretch = 0.97f + 0.03f * std::min(1.f, t * 3);
+                C2D_AlphaImageTint(&tint, std::min(1.f, t * 4));
+                C2D_DrawImageAt(image(tile), 200 - tile.w * stretch / 2, 120 - tile.h * stretch / 2,
+                    0.55f, &tint, stretch, stretch);
+            } else if (effect.kind == "mist_overlay") {
+                const auto tint = effect.variant == "night" ? rgba(59, 77, 122, 31) :
+                    effect.variant == "evening" ? rgba(217, 107, 67, 34) : rgba(221, 229, 238, 32);
+                for (int band = 0; band < 3; ++band) {
+                    const float drift = std::sin(t * (0.23f + 0.09f * band)) * 34;
+                    for (int puff = 0; puff < 4; ++puff) {
+                        const float x = puff * 118.f - 65 + (band % 2 ? drift : -drift);
+                        C2D_DrawEllipseSolid(x, 18 + band * 65 + (puff % 2) * 18, 0.58f, 175, 78, tint);
+                    }
+                }
+            } else if (effect.kind == "key_effect") {
+                const bool burst = effect.variant == "key_burst";
+                const float pulse = 1 + std::sin(t * 3.2f) * 0.07f;
+                const auto color = burst ? rgba(255, 77, 77, 188) : rgba(234, 179, 8, 188);
+                for (int ring = 0; ring < 2; ++ring) {
+                    const float radius = (burst ? 66.f : 49.f) * pulse - ring * 12;
+                    for (int i = 0; i < 24; ++i) {
+                        const float a = t * 0.65f + i * 0.26179939f, b = a + 0.195f;
+                        C2D_DrawLine(200 + radius * std::cos(a), 120 + radius * std::sin(a), color,
+                            200 + radius * std::cos(b), 120 + radius * std::sin(b), color, 1.5f, 0.57f);
+                    }
+                }
+            }
+        }
     }
 public:
     explicit StageView(std::string dir) : root(std::move(dir)) {
@@ -131,6 +172,14 @@ public:
             for (size_t n = 1; n < cols.size(); n += 2) parts.emplace_back(cols[n], cols[n + 1]);
         }
         if (tiles.empty() || (layouts.empty() && parts.empty())) throw std::runtime_error("missing texture index");
+        std::ifstream effectIndex(root + "/effects.tsv");
+        int effectId;
+        SpriteEffect effect;
+        while (effectIndex >> effectId >> effect.kind >> effect.variant >> id) {
+            effect.tile = id == "-" ? nullptr : &tiles.at(id);
+            if (!effects.emplace(effectId, effect).second) throw std::runtime_error("duplicate stage effect");
+        }
+        if (effectIndex.is_open() && !effectIndex.eof()) throw std::runtime_error("invalid effects.tsv");
     }
     void set(const rl::Stage& stage, const rl::Event& event, u64 now) {
         // Prior frame may still be reading an atlas we are about to release.
@@ -147,6 +196,13 @@ public:
         }
         for (int slot = 0; slot < static_cast<int>(stage.slots.size()); ++slot) {
             const auto& b = stage.slots[slot];
+            const auto visual = b.kind == 2 ? effects.find(b.sprite) : effects.end();
+            auto& active = activeEffects[slot];
+            if (visual == effects.end()) active = {};
+            else {
+                if (active.id != b.sprite) active = {b.sprite, now};
+                if (visual->second.tile) used.insert(visual->second.tile->sheet);
+            }
             if (b.kind != 1) continue;
             const int z = b.layer >= 0 ? b.layer : slot == 9 ? 499 : 20 + slot * 20;
             const auto push = [&](const Tile* tile, const Tile* other = nullptr) {
@@ -209,6 +265,7 @@ public:
             C2D_DrawImageAt(image(tile), layer.x + tile.x * layer.scale * horizontal,
                 layer.y + tile.y * layer.scale, 0.2f, &tint, layer.scale * horizontal, layer.scale);
         }
+        drawEffects(now);
         float opacity = wipe;
         if (transition && duration > 0) {
             const float part = std::clamp<float>(elapsed * 10 / duration, 0.f, 1.f);

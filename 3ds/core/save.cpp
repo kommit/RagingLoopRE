@@ -167,9 +167,15 @@ std::optional<Session> Saves::slot(int n) const {
     Stage::fields(s.stage, [&](auto&... ns) { ((ns = static_cast<int32_t>(d.number())), ...); });
     if (!d.bytes.empty()) {
         const auto modes = d.number();
-        if (modes > 3) throw std::runtime_error("invalid save session modes");
+        if (modes > 7) throw std::runtime_error("invalid save session modes");
         s.autoModeLocked = (modes & 1) != 0;
         s.fromBadEnd = (modes & 2) != 0;
+        if (modes & 4) {
+            const auto count = d.number();
+            if (count > historyCapacity) throw std::runtime_error("invalid save history");
+            for (uint32_t i = 0; i < count; ++i)
+                s.history.push_back({d.string(), d.string(), d.string()});
+        }
     }
     d.finish();
     return s;
@@ -187,8 +193,16 @@ void Saves::slot(int n, const Session& s) const {
     e.set(s.flags);
     e.string(s.stage.speaker);
     Stage::fields(s.stage, [&](const auto&... ns) { (e.number(ns), ...); });
-    if (s.autoModeLocked || s.fromBadEnd) {
-        e.number(unsigned(s.autoModeLocked) | unsigned(s.fromBadEnd) << 1);
+    if (s.autoModeLocked || s.fromBadEnd || !s.history.empty()) {
+        e.number(unsigned(s.autoModeLocked) | unsigned(s.fromBadEnd) << 1 | unsigned(!s.history.empty()) << 2);
+        if (!s.history.empty()) {
+            e.number(s.history.size());
+            for (const auto& entry : s.history) {
+                e.string(entry.speaker);
+                e.string(entry.text);
+                e.string(entry.voice);
+            }
+        }
     }
     write("slot" + std::to_string(n), e.bytes);
 }

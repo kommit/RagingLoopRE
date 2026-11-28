@@ -106,13 +106,28 @@ for (const [name, script] of corpus) {
   sizes.push([name, body.length]);
 }
 const graph = chart.chartsById.get('C02_01');
-const chartRows = [[12, 0], [13, 0], [15, 0]].map(([row, col]) => {
+const sampleRows = [[12, 0], [13, 0], [15, 0]].map(([row, col]) => {
   const node = graph.rows[row][col];
   assert(node.label && node.script);
   return ['C02_01', row, col, node.script, node.label, ...node.keyBadges.flatMap((b) => [b.kind, b.keyId])].join('\t');
 }).join('\n') + '\n';
+const chartRows = full ? [...chart.chartsById].flatMap(([id, graph]) =>
+  graph.rows.flatMap((row, r) => row.flatMap((node, c) => {
+    if (node.option === 'blank' || !node.label || !node.script) return [];
+    let target = node.script;
+    if (node.option === 'prev' || node.option === 'next') {
+      assert(chart.chartsById.has(node.targetChartId), 'Invalid chart link');
+      target = '@' + node.targetChartId;
+    } else if (!corpus.get(target)?.labels.has(node.label)) {
+      // The source table has an unreachable row: C04_01 / 往事.
+      assert.deepEqual([id, target, node.label], ['C04_01', 'scenario07_last', '往事']);
+      target = '-';
+    }
+    return [[id, r, c, target, node.label, ...node.keyBadges.flatMap((b) => [b.kind, b.keyId])].join('\t')];
+  }))).join('\n') + '\n' : sampleRows;
 fs.writeFileSync(path.join(dest, 'chart.tsv'), chartRows);
-fs.writeFileSync(path.join(dest, 'content.id'), digest.update(chartRows).digest('hex') + '\n');
+// The chart index changes presentation only. Preserve existing checkpoints and user slots.
+fs.writeFileSync(path.join(dest, 'content.id'), digest.update(sampleRows).digest('hex') + '\n');
 const report = {
   chapters: sizes.sort((a, b) => b[1] - a[1]),
   unsupported: Object.fromEntries([...gaps].sort()),

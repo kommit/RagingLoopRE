@@ -57,12 +57,17 @@ struct Stage {
         for (auto& bust : s.slots) Bust::fields(bust, f);
     }
 };
+struct HistoryEntry {
+    std::string speaker, text, voice;
+};
+constexpr size_t historyCapacity = 50;
 struct Session {
     std::string script, chart, saveLabel, date = "none";
     int pc = -1, resume = 0, cmp = 0;
     bool autosave = false, autoModeLocked = false, fromBadEnd = false;
     std::set<int> flags;
     Stage stage;
+    std::vector<HistoryEntry> history;
 };
 struct Progress {
     std::set<int> flags, trophies;
@@ -113,7 +118,7 @@ public:
     std::string contentId;
     size_t chapterPeak = 0;
     bool clickable(const ChartNode& node) const;
-    void activate(const std::string& id, int row, int col);
+    std::string activate(const std::string& id, int row, int col);
     void start(const std::string& script, const std::string& label, bool fromBadEnd = false);
     void load(Session saved);
     Session capture() const;

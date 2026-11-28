@@ -211,6 +211,20 @@ public:
         if (waitingForStart) ++interrupted;
         stop(1);
     }
+    bool voiceIdle() const {
+        const auto& voice = streams[1];
+        if (more(voice)) return false;
+        for (const auto& wave : voice.buffers)
+            if (wave.status == NDSP_WBUF_PLAYING || wave.status == NDSP_WBUF_QUEUED) return false;
+        return true;
+    }
+    void replayVoice(const std::string& id, u64 now) {
+        cancelVoice();
+        requestTick = now;
+        play(1, voiceKey(id));
+        // Replay is a menu action. Keep gameplay latency samples comparable.
+        waitingForStart = false;
+    }
     void prefetch(const std::string& voice) {
         if (!available || voice.empty()) return;
         const auto found = clips.find(voiceKey(voice));
@@ -218,7 +232,7 @@ public:
         prefetchedClip = &found->second;
         read(prefetchedClip->offset, prefetched.data(), std::min<size_t>(prefetched.size(), prefetchedClip->size));
     }
-    void state(const rl::Stage& stage, const rl::Event& event, u64 requested) {
+    void state(const rl::Stage& stage, const rl::Event& event, u64 requested, bool voiceEnabled = true) {
         if (!available) return;
         const std::string track = stage.bgm >= 0 ? "bgm/" + std::to_string(stage.bgm) : "";
         const auto beginBgm = [&](const std::string& key) {
@@ -243,7 +257,7 @@ public:
         }
         if (stage.playing && !track.empty() && track != bgm) beginBgm(track);
         if (!stage.playing && !bgm.empty() && fading != -1) stopBgm();
-        if ((event.kind == rl::Event::Dialogue || event.kind == rl::Event::Bonus) && !event.voice.empty()) {
+        if (voiceEnabled && (event.kind == rl::Event::Dialogue || event.kind == rl::Event::Bonus) && !event.voice.empty()) {
             requestTick = requested;
             play(1, voiceKey(event.voice));
         }

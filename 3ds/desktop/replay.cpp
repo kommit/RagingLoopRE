@@ -162,10 +162,15 @@ void recover(const rl::Vm& vm, const std::string& dir) {
     ++later.cmp;
     later.autoModeLocked = true;
     later.fromBadEnd = true;
+    later.history = {{"speaker", "first line\nsecond line", "voice1"}, {"", "next line", ""}};
     disk.slot(0, later);
     const auto latest = disk.slot(0);
     if (!disk.progress()->flags.count(2001) || !latest || latest->cmp != later.cmp ||
-        !latest->autoModeLocked || !latest->fromBadEnd)
+        !latest->autoModeLocked || !latest->fromBadEnd || latest->history.size() != 2 ||
+        latest->history[0].speaker != later.history[0].speaker ||
+        latest->history[0].text != later.history[0].text ||
+        latest->history[0].voice != later.history[0].voice ||
+        latest->history[1].text != later.history[1].text)
         throw std::runtime_error("newest save was not selected");
     std::ofstream(path + "/global.tmp") << "interrupted before commit";
     std::ofstream(path + "/slot0.tmp") << "interrupted before commit";
@@ -277,16 +282,23 @@ int main(int argc, char** argv) {
                 session.flags.insert(777);
                 probe.load(std::move(session));
                 probe.activate(id, chartRow, chartCol);
-                if (!probe.session.flags.empty() || probe.progress.flags != vm.progress.flags ||
+                if (!probe.session.flags.empty() || !probe.session.history.empty() || probe.progress.flags != vm.progress.flags ||
                     probe.progress.read != vm.progress.read || probe.progress.labels != vm.progress.labels)
                     throw std::runtime_error("chart jump did not preserve C and reset S");
                 vm.activate(id, chartRow, chartCol);
             } else if (cmd == "checkpoint") {
                 checkpoint.progress(vm.progress);
-                checkpoint.slot(0, vm.capture());
+                auto entry = vm.capture();
+                entry.history.clear();
+                checkpoint.slot(0, entry);
             } else if (cmd == "step" || cmd == "step-full") {
                 vm.step();
                 ++steps;
+                if (vm.session.history.size() > rl::historyCapacity ||
+                    (vm.event.kind == rl::Event::Dialogue && (vm.session.history.empty() ||
+                        vm.session.history.back().text != vm.event.text ||
+                        vm.session.history.back().voice != vm.event.voice)))
+                    throw std::runtime_error("dialogue history did not follow the replay");
                 const auto actual = snapshot(vm, cmd == "step");
                 const auto& expected = fields.at(1);
                 if (actual != expected) {
@@ -300,6 +312,18 @@ int main(int argc, char** argv) {
         }
         if (!trace.eof() || !steps || (full && (!allKeys || !trueEnding || extrasCompleted.size() != 5)))
             throw std::runtime_error("incomplete replay");
+        if (full) {
+            rl::Vm chart(argv[1]);
+            chart.start("scenario01_start", "教程");
+            chart.session.flags.insert(777);
+            const auto before = chart.session.pc;
+            const auto link = chart.nodes.at(1);
+            if (chart.clickable(link)) throw std::runtime_error("unvisited chart link was enabled");
+            chart.progress.labels[link.label] = 1;
+            if (chart.activate(link.chart, link.row, link.col) != "C01_01" ||
+                chart.session.pc != before || !chart.session.flags.count(777))
+                throw std::runtime_error("chart navigation unexpectedly restarted the story");
+        }
         recover(vm, scratch);
         testLayout();
         if (!full) {
