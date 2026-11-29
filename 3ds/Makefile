@@ -11,9 +11,14 @@ FULL_APP := build/RagingLoopFull
 SD := local/sdmc/3ds/RagingLoopSample
 MOVIE_PROFILE ?= small
 MOVIE_SOURCE ?= ../web/assets_extracted/streaming/Movies
+UI_TITLE_SHEET ?= ../web/assets_extracted/streaming/ui/n_back02.png
+BANNERTOOL ?= bannertool
+MAKEROM ?= makerom
+FULL_CIA := local/full/RagingLoopFull.cia
+STANDALONE_CIA := local/full/RagingLoopFull-Standalone.cia
 ARM_CORE = $(patsubst core/%.cpp,build/%.arm.o,$(wildcard core/*.cpp))
 
-.PHONY: all desktop core-ts record data test test-full package package-full full-audio full-graphics full-font full-movies movie-checkpoint movie-test clean
+.PHONY: all desktop core-ts record data test test-full package package-full full-audio full-graphics full-font full-movies cia cia-standalone movie-checkpoint movie-test clean
 all: $(APP).3dsx
 
 build:
@@ -39,11 +44,37 @@ $(APP).smdh: Makefile | build
 $(APP).3dsx: $(APP).elf $(APP).smdh
 	3dsxtool $< $@ --smdh=$(APP).smdh
 
-$(FULL_APP).smdh: Makefile | build
-	smdhtool --create "Raging Loop Full" "Full-media test build" "RagingLoopRev" $(DEVKITPRO)/libctru/default_icon.png $@
+build/cia-icon.png build/cia-banner.png build/cia-banner.wav: tools/cia-assets.py | build
+	python3 tools/cia-assets.py --ui-sheet "$(UI_TITLE_SHEET)" --audio-dir local/full/audio --out-dir build
+
+$(FULL_APP).smdh: Makefile build/cia-icon.png | build
+	@if command -v "$(BANNERTOOL)" >/dev/null; then \
+		"$(BANNERTOOL)" makesmdh -s "人狼村之谜" -l "人狼村之谜 Raging Loop" -p "RagingLoopRev" -i build/cia-icon.png -o $@; \
+	else \
+		smdhtool --create "人狼村之谜" "Raging Loop (3DS)" "RagingLoopRev" build/cia-icon.png $@; \
+	fi
 
 $(FULL_APP).3dsx: $(FULL_APP).elf $(FULL_APP).smdh
 	3dsxtool $< $@ --smdh=$(FULL_APP).smdh
+
+$(FULL_APP).bnr: build/cia-banner.png build/cia-banner.wav | build
+	@command -v "$(BANNERTOOL)" >/dev/null || { printf '未找到 %s，请先安装 bannertool（如 yay -S bannertool-git）。\n' "$(BANNERTOOL)" >&2; exit 1; }
+	"$(BANNERTOOL)" makebanner -i build/cia-banner.png -a build/cia-banner.wav -o $@
+
+$(FULL_CIA): $(FULL_APP).elf $(FULL_APP).smdh $(FULL_APP).bnr cia.rsf
+	@command -v "$(MAKEROM)" >/dev/null || { printf '未找到 %s，请先安装 makerom（如 yay -S makerom-git）。\n' "$(MAKEROM)" >&2; exit 1; }
+	@mkdir -p $(dir $@)
+	"$(MAKEROM)" -f cia -o $@ -rsf cia.rsf -target t -exefslogo -elf $(FULL_APP).elf -icon $(FULL_APP).smdh -banner $(FULL_APP).bnr
+
+$(STANDALONE_CIA): $(FULL_APP).elf $(FULL_APP).smdh $(FULL_APP).bnr cia.rsf tools/cia-assets.py
+	@test -f local/full/sdmc/3ds/RagingLoopFull/data/content.id || { printf '未找到已展开的全量资源目录 local/full/sdmc/3ds/RagingLoopFull/data。\n' >&2; exit 1; }
+	@command -v "$(MAKEROM)" >/dev/null || { printf '未找到 %s，请先安装 makerom（如 yay -S makerom-git）。\n' "$(MAKEROM)" >&2; exit 1; }
+	@mkdir -p $(dir $@)
+	python3 tools/cia-assets.py --romfs-rsf cia.rsf local/full/sdmc/3ds/RagingLoopFull/data build/cia-standalone.rsf
+	"$(MAKEROM)" -f cia -o $@ -rsf build/cia-standalone.rsf -target t -exefslogo -elf $(FULL_APP).elf -icon $(FULL_APP).smdh -banner $(FULL_APP).bnr
+
+cia: $(FULL_CIA)
+cia-standalone: $(STANDALONE_CIA)
 
 desktop: build/replay
 build/replay: desktop/replay.cpp $(wildcard core/*.cpp) $(HEADERS) | build

@@ -82,6 +82,15 @@ SD:/
 
 生成的 `local/full/RagingLoopFull-SD.zip` 可解压到 SD 卡根目录。它安装在 `SD:/3ds/RagingLoopFull/`，通过 Homebrew Launcher 打开 **Raging Loop Full**。全量包已收录完整 `OP`、`ED`、`LOOP` 影片（256×144，15 fps；可用 `make -C 3ds full-movies` 单独重导），启动时先播放 `OP` 再进入标题画面，并在自己的目录存档及生成 `metrics.tsv`。真机仍使用本机导出的 `SD:/3ds/dspfirm.cdc`。
 
+安装 `bannertool` 与 `makerom` 后，还可生成 3DS 桌面安装包：
+
+```sh
+make -C 3ds cia             # 生成约 1 MB 的 local/full/RagingLoopFull.cia（读取 SD:/3ds/RagingLoopFull/data）
+make -C 3ds cia-standalone  # 生成内嵌 RomFS 全量资源的 local/full/RagingLoopFull-Standalone.cia
+```
+
+程序启动时若检测到内嵌 `romfs:/content.id` 则优先读取 `romfs:`，否则读取 `sdmc:/3ds/RagingLoopFull/data`；存档统一保存在 `sdmc:/3ds/RagingLoopFull/saves`，`.3dsx` 与两种 `.cia` 存档互通。`cia.rsf` 使用 Old 3DS 标准 `64MB` 内存模式，并配置了 `1ff00000-1ff7ffff` DSP 静态内存映射、`APT:U` 与 `dsp::DSP` 权限。
+
 - 先听起始台词并推进，核对双人立绘和换脸。到有 BGM 的段落试慢读和连续快翻，再试一次存读档。退出后查看 `metrics.tsv`，重点观察缓冲耗尽、最长帧和线性内存余量。
 - 全量语音采用 22.05 kHz IMA ADPCM，保留原始 13 条立体声语音的声道。音乐用 32 kHz IMA ADPCM，音效用 32 kHz PCM。原立体声 Vorbis 对照文件另存于 `local/full/original-stereo/`。
 - 3DS 正文使用覆盖简中剧本和界面的 16 px 分页字库。另外导出了 Neythal 显示字体。主字体缺少的 3 个字符由 Noto Sans CJK SC 补齐，可用 `CJK_FALLBACK_FONT` 和 `CJK_FALLBACK_INDEX` 配置 TTC 路径和字面索引。

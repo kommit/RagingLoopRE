@@ -8,6 +8,7 @@
 #include <ctime>
 #include <fstream>
 #include <stdexcept>
+#include <sys/stat.h>
 
 namespace {
 #ifdef RL_FULL_MEDIA
@@ -17,7 +18,6 @@ constexpr bool fullMedia = true;
 const std::string base = "sdmc:/3ds/RagingLoopSample";
 constexpr bool fullMedia = false;
 #endif
-const std::string content = base + "/data";
 constexpr int pageRows = 7;
 constexpr int advanceY = 207;
 constexpr int footerChartEnd = 104, footerActionEnd = 212;
@@ -37,14 +37,19 @@ void box(int x, int y, int w, int h, uint32_t color) {
 }
 
 class Player {
-    rl::Vm vm{content};
-    rl::Saves slots{base + "/saves", vm.contentId};
-    rl::Saves checkpoint{content + "/checkpoint", vm.contentId};
-    Font font{content};
-    StageView stage{content};
-    Audio audio{content};
+    static std::string resolveContent(bool romfs) {
+        if (romfs && std::ifstream("romfs:/content.id")) return "romfs:";
+        return base + "/data";
+    }
+    std::string content;
+    rl::Vm vm;
+    rl::Saves slots;
+    rl::Saves checkpoint;
+    Font font;
+    StageView stage;
+    Audio audio;
     Movie movie;
-    FrontendData ui{content};
+    FrontendData ui;
     std::set<std::pair<std::string, int>> included;
     std::vector<rl::TextLine> pages;
     struct HistoryLine { rl::TextLine speaker, text; };
@@ -1276,7 +1281,10 @@ class Player {
         }
     }
 public:
-    explicit Player(uint32_t baseline) : minLinearFree(linearSpaceFree()), initialLinearFree(baseline) {
+    explicit Player(uint32_t baseline, bool romfs)
+        : content(resolveContent(romfs)), vm(content), slots(base + "/saves", vm.contentId),
+          checkpoint(content + "/checkpoint", vm.contentId), font(content), stage(content),
+          audio(content), ui(content), minLinearFree(linearSpaceFree()), initialLinearFree(baseline) {
         const auto existing = slots.progress();
         if (!fullMedia) {
             std::ifstream file(content + "/stops.tsv");
@@ -1564,6 +1572,9 @@ public:
 
 int main() {
     gfxInitDefault();
+    const bool romfs = R_SUCCEEDED(romfsInit());
+    ::mkdir("sdmc:/3ds", 0777);
+    ::mkdir(base.c_str(), 0777);
     std::string failure;
     const bool gpu = C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
     const bool graphics = gpu && C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
@@ -1574,7 +1585,7 @@ int main() {
         try {
             if (!upper || !lower) throw std::runtime_error("cannot create render targets");
             hidSetRepeatParameters(22, 7);
-            Player player(linearSpaceFree());
+            Player player(linearSpaceFree(), romfs);
             while (aptMainLoop()) {
                 hidScanInput();
                 const auto keys = hidKeysDown();
@@ -1604,5 +1615,6 @@ int main() {
             gspWaitForVBlank();
         }
     }
+    if (romfs) romfsExit();
     gfxExit();
 }
