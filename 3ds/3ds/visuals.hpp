@@ -106,6 +106,8 @@ class StageView {
     std::array<ActiveEffect, 10> activeEffects{};
     std::vector<Layer> layers;
     const Tile* background = nullptr;
+    const Tile* titleTile = nullptr;
+    bool titleMode = false;
     u64 cue = 0;
     uint32_t color = 0;
     int wipe = 0, wipeColor = 0, duration = 0, transition = 0;
@@ -202,10 +204,38 @@ public:
             if (!effects.emplace(effectId, effect).second) throw std::runtime_error("duplicate stage effect");
         }
         if (effectIndex.is_open() && !effectIndex.eof()) throw std::runtime_error("invalid effects.tsv");
+        std::ifstream sources(root + "/image-sources.tsv");
+        for (std::string sourcePath; sources >> id >> sourcePath;) {
+            if (sourcePath == "ui/n_back02.png") {
+                const auto found = tiles.find(id);
+                if (found != tiles.end()) titleTile = &found->second;
+            }
+        }
+    }
+    void setTitle(u64 now) {
+        C3D_FrameSync();
+        layers.clear();
+        background = nullptr;
+        activeEffects = {};
+        titleMode = true;
+        transition = 0;
+        wipe = 0;
+        cue = now;
+        for (auto it = sheets.begin(); it != sheets.end();) {
+            if (!titleTile || it->first != titleTile->sheet) it = sheets.erase(it);
+            else ++it;
+        }
+        if (titleTile && !sheets.count(titleTile->sheet)) {
+            auto sheet = loadSheet(root + "/" + titleTile->sheet + ".t3x");
+            auto texture = C2D_SpriteSheetGetImage(sheet.get(), 0).tex;
+            C3D_TexSetFilter(texture, GPU_LINEAR, GPU_LINEAR);
+            sheets.emplace(titleTile->sheet, std::move(sheet));
+        }
     }
     void set(const rl::Stage& stage, const rl::Event& event, u64 now) {
         // Prior frame may still be reading an atlas we are about to release.
         C3D_FrameSync();
+        titleMode = false;
         layers.clear();
         std::set<std::string> used;
         background = nullptr;
@@ -311,8 +341,39 @@ public:
             C2D_DrawImage(sprite, &params, &tint);
         }
     }
+    void drawRegion(const Tile& tile, float sx, float sy, float sw, float sh,
+                    float dx, float dy, float dw, float dh, float depth, float alpha = 1.f) {
+        auto sprite = image(tile);
+        auto crop = *sprite.subtex;
+        const float u0 = sx / tile.w, u1 = (sx + sw) / tile.w;
+        const float v0 = sy / tile.h, v1 = (sy + sh) / tile.h;
+        const auto trim = [](float& first, float& last, float begin, float end) {
+            const float delta = last - first;
+            last = first + delta * end;
+            first += delta * begin;
+        };
+        trim(crop.left, crop.right, u0, u1);
+        trim(crop.top, crop.bottom, v0, v1);
+        sprite.subtex = &crop;
+        C2D_ImageTint tint;
+        C2D_AlphaImageTint(&tint, alpha);
+        const C2D_DrawParams params{{dx, dy, dw, dh}, {0.f, 0.f}, depth, 0.f};
+        C2D_DrawImage(sprite, &params, &tint);
+    }
     void draw(u64 now, bool separatePortrait = false) {
         const double elapsed = (now - cue) / double(SYSCLOCK_ARM11);
+        if (titleMode) {
+            C2D_DrawRectSolid(0, 0, 0, 400, 240, rgba(242, 240, 244));
+            if (titleTile) {
+                const float drift = static_cast<float>(std::sin(elapsed * 0.35) * 16.0);
+                drawRegion(*titleTile, 0, 0, 560, 52, -24 + drift, 2, 448, 44, 0.12f, 0.92f);
+                drawRegion(*titleTile, 0, 0, 560, 52, -24 - drift * 0.6f, 14, 448, 36, 0.14f, 0.55f);
+                drawRegion(*titleTile, 0, 96, 386, 234, -10, 26, 386 * 0.82f, 234 * 0.82f, 0.25f);
+                drawRegion(*titleTile, 406, 194, 162, 62, 245, 118, 162 * 0.90f, 62 * 0.90f, 0.35f);
+            }
+            C2D_DrawRectSolid(0, 218, 0.72f, 400, 22, rgba(15, 21, 30, 236));
+            return;
+        }
         C2D_DrawRectSolid(0, yOffset, 0, 400, 225, color);
         if (background) C2D_DrawImageAt(image(*background), 0, yOffset, 0.1f);
         const bool blink = blinkAt(now);

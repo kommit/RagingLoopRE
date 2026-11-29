@@ -10,6 +10,8 @@ import { writeFrontend } from './frontend.mjs';
 const root = path.join(local, 'full');
 const audioDir = path.join(root, 'audio');
 const graphicsDir = path.join(root, 'graphics');
+const fontDir = fs.existsSync(path.join(graphicsDir, 'font14-pages.tsv')) ? graphicsDir : path.join(root, 'font14');
+const moviesDir = path.join(root, 'movies');
 const chapters = path.join(root, 'chapters');
 const json = (dir, name) => JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
 const tsv = (dir, name) => fs.readFileSync(path.join(dir, name), 'utf8').trimEnd()
@@ -78,10 +80,29 @@ const parts = new Map(tsv(graphicsDir, 'parts.tsv').map(([id, role, index, image
 const absentParts = new Map(imageRefs.absentRegistryImages.filter((entry) => entry.index !== undefined)
   .map((entry) => [[entry.id, entry.role, entry.index].join(':'), entry.asset]));
 const observedMissing = new Map();
-const font = new Set(tsv(graphicsDir, 'font14-pages.tsv').map(([cp]) => Number(cp)));
-assert.equal(font.size, texture.glyphs);
+const fontRows = tsv(fontDir, 'font14-pages.tsv');
+const font = new Set(fontRows.map(([cp]) => Number(cp)));
+if (fontDir === graphicsDir) assert.equal(font.size, texture.glyphs);
+const fontPages = new Set(fontRows.map(([, page]) => page)).size;
 const fontBytes = Object.entries(texture.linearBytesBySheet).filter(([name]) => /^font14-\d+$/.test(name))
-  .reduce((sum, [, size]) => sum + size, 0);
+  .reduce((sum, [, size]) => sum + size, 0) || fontPages * 1024 * 512;
+const movieFiles = [...movies].sort().map((name) => {
+  const file = path.join(moviesDir, name + '.rlm');
+  assert(fs.existsSync(file), 'Missing encoded movie: ' + file);
+  const size = fs.statSync(file).size;
+  const header = Buffer.alloc(20);
+  const fd = fs.openSync(file, 'r');
+  try { assert.equal(fs.readSync(fd, header, 0, 20, 0), 20); } finally { fs.closeSync(fd); }
+  assert.equal(header.subarray(0, 4).toString('ascii'), 'RLM1', 'Invalid movie magic: ' + name);
+  const [width, height, fps, frames] = [4, 8, 12, 16].map((offset) => header.readUInt32LE(offset));
+  assert((width === 256 && height === 144 && fps === 15) || (width === 320 && height === 180 && fps === 20),
+    'Unsupported movie profile: ' + name);
+  assert(frames > 0 && frames <= 10 * 60 * fps, 'Invalid movie frame count: ' + name);
+  const videoBytes = width * ((height + 7) & ~7) * 2;
+  const totalSamples = Math.floor((frames * 32000) / fps);
+  assert.equal(size, 20 + frames * videoBytes + totalSamples * 4, 'Invalid movie size: ' + name);
+  return { name, file, width, height, fps, frames, durationSeconds: Number((frames / fps).toFixed(3)), bytes: size };
+});
 let stagePeak = { bytes: 0 };
 let stops = 0;
 const trace = fs.createReadStream(path.join(root, 'trace.tsv'), 'utf8');
@@ -144,8 +165,18 @@ try {
   fs.mkdirSync(data, { recursive: true });
   writeFrontend(data, clips);
   for (const file of fs.readdirSync(graphicsDir)) {
-    if (!file.endsWith('.json')) fs.copyFileSync(path.join(graphicsDir, file), path.join(data, file));
+    if (file.endsWith('.json')) continue;
+    if (fontDir !== graphicsDir && (/^font-\d+\.t3x$/.test(file) || file === 'font-pages.tsv')) continue;
+    fs.copyFileSync(path.join(graphicsDir, file), path.join(data, file));
   }
+  if (fontDir !== graphicsDir) {
+    for (const file of fs.readdirSync(fontDir)) {
+      if (!file.endsWith('.json')) fs.copyFileSync(path.join(fontDir, file), path.join(data, file));
+    }
+  }
+  fs.mkdirSync(path.join(data, 'movies'));
+  for (const movie of movieFiles)
+    fs.linkSync(movie.file, path.join(data, 'movies', movie.name + '.rlm'));
   for (const file of ['audio.bin', 'audio.tsv', 'audio-sources.tsv'])
     fs.linkSync(path.join(audioDir, file), path.join(data, file));
   for (const file of fs.readdirSync(chapters))
@@ -175,12 +206,15 @@ try {
   if (verify.error || verify.status !== 0) throw new Error('Full SD ZIP verification failed');
 
   const report = {
-    images: texture.imageCount, sheets: texture.sheets, glyphs: texture.glyphs,
-    fontPages: texture.fontPages, missingGlyphs: 0, fallbackGlyphs: texture.fallbackGlyphs,
+    images: texture.imageCount, sheets: texture.sheets, glyphs: font.size,
+    fontPages, missingGlyphs: 0, fallbackGlyphs: texture.fallbackGlyphs,
     displayFontGlyphs: texture.displayFontGlyphs, displayFontPages: texture.displayFontPages,
     imageRefs: { ...imageRefs, observedMissingOptionalLayers: [...observedMissing.values()] },
     audio: { ...audio, distinctScriptReferences: referencedAudio.size, missingScriptReferences: missingAudio },
-    movieEvents: [...movies].sort(), replayedStops: stops,
+    movieEvents: [...movies].sort(),
+    movies: movieFiles.map(({ file, ...entry }) => entry),
+    moviesBytes: movieFiles.reduce((sum, entry) => sum + entry.bytes, 0),
+    replayedStops: stops,
     fontLinearBytes: fontBytes, peakStageTextures: stagePeak,
     peakFontAndStageTextureBytes: fontBytes + stagePeak.bytes,
     packagedFiles: packedFiles.length, audioBytes: audioSize,

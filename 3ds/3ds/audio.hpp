@@ -207,6 +207,16 @@ public:
         bgm.clear();
         fading = 0;
     }
+    void playBgm(int id) {
+        if (!available) return;
+        const std::string key = "bgm/" + std::to_string(id);
+        if (bgm != key) {
+            play(0, key);
+            bgm = key;
+        }
+        fading = 0;
+        mix(0, 0.32f);
+    }
     void cancelVoice() {
         if (waitingForStart) ++interrupted;
         stop(1);

@@ -13,7 +13,7 @@ MOVIE_PROFILE ?= small
 MOVIE_SOURCE ?= ../web/assets_extracted/streaming/Movies
 ARM_CORE = $(patsubst core/%.cpp,build/%.arm.o,$(wildcard core/*.cpp))
 
-.PHONY: all desktop core-ts record data test test-full package package-full full-audio full-graphics full-font movie-checkpoint movie-test clean
+.PHONY: all desktop core-ts record data test test-full package package-full full-audio full-graphics full-font full-movies movie-checkpoint movie-test clean
 all: $(APP).3dsx
 
 build:
@@ -86,7 +86,10 @@ full-graphics: core-ts
 full-font: core-ts
 	DEVKITPRO=$(DEVKITPRO) node tools/full-graphics.mjs --font-only
 
-package-full: $(FULL_APP).3dsx test-full test full-audio full-graphics
+full-movies:
+	python3 tools/movie-clips.py "$(MOVIE_SOURCE)" local/full/movies --profile "$(MOVIE_PROFILE)" --full
+
+package-full: $(FULL_APP).3dsx test-full test full-audio full-graphics full-movies
 	build/replay local/full/chapters local/trace.tsv local/full/checkpoint local/full/desktop-save
 	node tools/package-full.mjs
 
@@ -109,6 +112,7 @@ movie-test: $(FULL_APP).3dsx movie-checkpoint
 		mkdir "$$app/data/movies"; \
 		cp "local/movies/$(MOVIE_PROFILE)/"*.rlm "$$app/data/movies/"; \
 		cp $(FULL_APP).3dsx "$$app/"; \
+		: > "$$app/boot-checkpoint"; \
 		truncate -s 4096 "$$app/../dspfirm.cdc"; \
 		printf 'APPIMAGE_EXTRACT_AND_RUN=1 XDG_DATA_HOME="%s" azahar "%s"\n' \
 			"$$(realpath "$$dest")" "$$(realpath "$$app/RagingLoopFull.3dsx")"

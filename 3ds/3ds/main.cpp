@@ -68,11 +68,11 @@ class Player {
     int historyOffset = 0, replayedHistory = -1, historyTouchY = -1, historyTouchIndex = -1;
     float historyScroll = 0, historyDragStart = 0;
     bool historyDragged = false;
-    bool chartOpen = false, finished = false, paused = false;
+    bool chartOpen = false, finished = false, paused = false, atTitle = false;
     enum class Speed { Normal, Auto, Read };
     enum class Menu {
-        Main, NewGame, Chapters, Chart, History, HistoryLine, Saves, SaveActions, Overwrite,
-        Endings, Extras, Voices, Gallery, Image, Keys, Key, BonusFilm
+        Title, Main, NewGame, Chapters, Chart, History, HistoryLine, Saves, SaveActions, Overwrite,
+        ExtrasHub, Endings, Extras, Voices, Gallery, Image, Keys, Key, BonusFilm
     };
     struct Panel {
         Menu menu;
@@ -109,7 +109,7 @@ class Player {
     float dialogueScale() const { return font.hasNative14() ? 1.f : 14.f / 16.f; }
     int dialogueRows() const { return fullUi() ? upperPageRows : pageRows; }
     bool pausable() const {
-        return !finished && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::ChoiceMenu);
+        return !atTitle && !finished && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::ChoiceMenu);
     }
     void saveProgress() { slots.progress(vm.progress); }
     void mark(const std::string& message, SlotTone tone = SlotTone::Hint) { notice = message; noticeTone = tone; }
@@ -149,6 +149,27 @@ class Player {
         auto& card = slotCards[slot];
         if (!card) card = readSlotCard(slot);
         return *card;
+    }
+    void refreshSlotCards() {
+        for (int slot = 0; slot < static_cast<int>(slotCards.size()); ++slot) slotCards[slot] = readSlotCard(slot);
+    }
+    std::optional<int> latestSaveSlot() {
+        std::optional<int> bestTimestamped, bestLegacy;
+        std::string bestTime;
+        for (int index = 0; index < static_cast<int>(slotCards.size()); ++index) {
+            const int slot = gridSlot(index);
+            const auto& card = slotCard(slot);
+            if (!card.present) continue;
+            if (card.timestamp.size() == 19) {
+                if (!bestTimestamped || card.timestamp > bestTime) {
+                    bestTimestamped = slot;
+                    bestTime = card.timestamp;
+                }
+            } else if (!bestLegacy) {
+                bestLegacy = slot;
+            }
+        }
+        return bestTimestamped ? bestTimestamped : bestLegacy;
     }
     void announceSlot(const std::string& message, u64 now, SlotTone tone = SlotTone::Hint) {
         slotToast = {message, tone};
@@ -269,11 +290,12 @@ class Player {
         if (e.kind == rl::Event::End) {
             finished = true;
             if (fullUi()) {
-                speed = Speed::Normal;
-                audio.reset();
                 saveProgress();
-                push(Menu::Main);
-                if (e.destination == "endlist") push(Menu::Endings);
+                enterTitle(now, false);
+                if (e.destination == "endlist") {
+                    push(Menu::ExtrasHub);
+                    push(Menu::Endings);
+                }
             }
         }
         schedule(now);
@@ -341,6 +363,7 @@ class Player {
         vm.load(*saved);
         audio.reset();
         if (fullUi()) {
+            atTitle = false;
             panels.clear();
             resetHistory();
             speed = saved->autoModeLocked ? Speed::Auto : Speed::Normal;
@@ -368,6 +391,7 @@ class Player {
         saveProgress();
     }
     void start(const std::string& script, const std::string& label, u64 now, bool ending = false) {
+        atTitle = false;
         audio.reset();
         panels.clear();
         resetHistory();
@@ -375,6 +399,25 @@ class Player {
         speed = Speed::Normal;
         vm.start(script, label, ending);
         step(now);
+    }
+    void enterTitle(u64 now, bool playOp) {
+        atTitle = true;
+        finished = false;
+        replaying = false;
+        waitUntil = 0;
+        nextAdvance = 0;
+        speed = Speed::Normal;
+        pages.clear();
+        choices.clear();
+        cinema.clear();
+        panels.clear();
+        notice.clear();
+        resetHistory();
+        refreshSlotCards();
+        stage.setTitle(now);
+        push(Menu::Title);
+        audio.reset();
+        if (!playOp || !movie.open(content, "OP", audio.available)) audio.playBgm(17);
     }
     void reportSlot(const std::string& message, u64 now, SlotTone tone) {
         if (fullUi() && panels.empty()) announceSlot(message, now, tone);
@@ -560,17 +603,42 @@ class Player {
         if (panels.empty()) return;
         const auto& p = panels.back();
         switch (p.menu) {
+        case Menu::Title: {
+            const auto latest = latestSaveSlot();
+            rows = {{"继续游戏", latest ? slotName(*latest) : "无存档", bool(latest)},
+                    {"新游戏", ""},
+                    {"读取存档", ""},
+                    {"流程图", ""},
+                    {"附赠与鉴赏", ""},
+                    {"退出程序", ""}};
+            break;
+        }
         case Menu::Main:
             rows = {{"返回剧情", "", !finished}, {"从头开始", ""}, {"流程图", ""}, {"日志", ""},
                     {"存档管理", ""}, {"自动播放", speed == Speed::Auto ? "开启" : "关闭", !vm.session.autoModeLocked},
                     {"钥匙", ""}, {"结局一览", ""}, {"番外", ""}, {"声优感言", ""}, {"画廊", ""},
                     {"暴露模式", !vm.progress.flags.count(71) ? "锁定" :
                         vm.progress.flags.count(1025) ? "开启" : "关闭", bool(vm.progress.flags.count(71))},
-                    {"退出程序", ""}};
+                    {"返回标题", ""}, {"退出程序", ""}};
             break;
         case Menu::NewGame:
-            rows = {{"返回", ""}, {"从开端开始", ""}, {"从教程开始", ""}};
+            if (atTitle) rows = {{"从开端开始", ""}, {"从教程开始", ""}};
+            else rows = {{"返回", ""}, {"从开端开始", ""}, {"从教程开始", ""}};
             break;
+        case Menu::ExtrasHub: {
+            int keyCount = 0, endingCount = 0;
+            for (int k = 1; k <= 20; ++k) keyCount += vm.progress.flags.count(k);
+            for (const auto& item : ui.items("ending")) endingCount += unlocked(Menu::Endings, item);
+            rows = {{"播放 OP", ""},
+                    {"钥匙", std::to_string(keyCount) + "/20"},
+                    {"结局一览", std::to_string(endingCount) + "/" + std::to_string(ui.items("ending").size())},
+                    {"番外", vm.progress.flags.count(71) ? "" : "锁定", bool(vm.progress.flags.count(71))},
+                    {"声优感言", ""},
+                    {"画廊", ""},
+                    {"暴露模式", !vm.progress.flags.count(71) ? "锁定" :
+                        vm.progress.flags.count(1025) ? "开启" : "关闭", bool(vm.progress.flags.count(71))}};
+            break;
+        }
         case Menu::Chapters:
             for (size_t i = 0; i < ui.chapters.size(); ++i) {
                 const auto& c = ui.chapters[i];
@@ -627,16 +695,22 @@ class Player {
         return menu == Menu::SaveActions || menu == Menu::Overwrite;
     }
     void openSaves() {
-        for (int slot = 0; slot < static_cast<int>(slotCards.size()); ++slot) slotCards[slot] = readSlotCard(slot);
+        refreshSlotCards();
         push(Menu::Saves);
-        panels.back().row = saveSlot + 1;
-        panels.back().scroll = saveScroll(panels.back().row);
+        int targetSlot = saveSlot;
+        if (atTitle) {
+            if (const auto latest = latestSaveSlot()) targetSlot = *latest;
+        }
+        const int row = targetSlot == rl::Saves::autoSlot ? 0 : targetSlot + 1;
+        panels.back().row = row;
+        panels.back().scroll = saveScroll(row);
     }
     void push(Menu menu, std::string value = {}) {
         historyTouchY = -1;
         if (speed == Speed::Read) speed = Speed::Normal;
         panels.push_back({menu, 0, std::move(value)});
         refresh();
+        if (menu == Menu::Title && !rows.empty()) panels.back().row = rows[0].enabled ? 0 : 1;
         if (menu == Menu::SaveActions) {
             const auto first = std::find_if(rows.begin(), rows.end(), [](const Row& row) { return row.enabled; });
             if (first != rows.end()) panels.back().row = first - rows.begin();
@@ -665,11 +739,15 @@ class Player {
     void pop(u64 now) {
         if (panels.empty()) return;
         const auto menu = panels.back().menu;
-        if (menu == Menu::Image) stage.set(vm.session.stage, event(), now);
+        if (menu == Menu::Image) {
+            if (atTitle) stage.setTitle(now);
+            else stage.set(vm.session.stage, event(), now);
+        }
         if (menu == Menu::BonusFilm) cinema.clear();
         if (replaying && (menu == Menu::HistoryLine || menu == Menu::BonusFilm)) {
             audio.cancelVoice();
             replaying = false;
+            if (menu == Menu::BonusFilm && atTitle) audio.playBgm(17);
         }
         panels.pop_back();
         refresh();
@@ -695,7 +773,38 @@ class Player {
             else pop(now);
             return;
         }
-        if (!rows[p.row].enabled) { mark("尚未解锁"); return; }
+        if (!rows[p.row].enabled) { mark(p.menu == Menu::Title ? "暂无存档记录" : "尚未解锁"); return; }
+        if (p.menu == Menu::Title) {
+            switch (p.row) {
+            case 0:
+                if (const auto slot = latestSaveSlot()) load(*slot, now);
+                break;
+            case 1: push(Menu::NewGame); break;
+            case 2: openSaves(); break;
+            case 3: push(Menu::Chapters); break;
+            case 4: push(Menu::ExtrasHub); break;
+            case 5: exit = true; break;
+            }
+            return;
+        }
+        if (p.menu == Menu::ExtrasHub) {
+            switch (p.row) {
+            case 0:
+                if (movie.open(content, "OP", audio.available)) audio.reset();
+                break;
+            case 1: push(Menu::Keys); break;
+            case 2: push(Menu::Endings); break;
+            case 3: push(Menu::Extras); break;
+            case 4: push(Menu::Voices); break;
+            case 5: push(Menu::Gallery); break;
+            case 6:
+                if (!vm.progress.flags.erase(1025)) vm.progress.flags.insert(1025);
+                saveProgress();
+                refresh();
+                break;
+            }
+            return;
+        }
         if (p.menu == Menu::Main) {
             switch (p.row) {
             case 0: pop(now); break;
@@ -717,12 +826,17 @@ class Player {
                 saveProgress();
                 refresh();
                 break;
-            case 12: exit = true; break;
+            case 12:
+                saveProgress();
+                enterTitle(now, false);
+                break;
+            case 13: exit = true; break;
             }
             return;
         }
         if (p.menu == Menu::NewGame) {
-            if (!p.row) pop(now);
+            if (atTitle) start("scenario01_start", ui.chapters.at(p.row == 0 ? 1 : 0).entry, now);
+            else if (!p.row) pop(now);
             else start("scenario01_start", ui.chapters.at(p.row == 1 ? 1 : 0).entry, now);
             return;
         }
@@ -735,6 +849,7 @@ class Player {
                 refresh();
                 return;
             }
+            atTitle = false;
             audio.reset();
             panels.clear();
             resetHistory();
@@ -754,6 +869,7 @@ class Player {
         case Menu::Endings: start("gameover", item.detail, now, true); break;
         case Menu::Extras: start(item.id, "", now); break;
         case Menu::Voices:
+            if (atTitle) audio.reset();
             roll(item.id, 48);
             replaying = true;
             audio.replayVoice(item.id, now);
@@ -784,7 +900,11 @@ class Player {
     void updatePanel(u32 keys, u32 repeat, touchPosition touch, u64 now, u64 elapsed) {
         const auto menu = panels.back().menu;
         if ((keys & (KEY_B | KEY_START)) || ((keys & KEY_TOUCH) && touch.py >= advanceY && touch.px < 104)) {
-            if (panels.size() != 1 || !finished || menu != Menu::Main) pop(now);
+            if (menu != Menu::Title && (panels.size() != 1 || !finished || menu != Menu::Main)) pop(now);
+            return;
+        }
+        if (menu == Menu::Title && (keys & KEY_L)) {
+            openSaves();
             return;
         }
         if (menu == Menu::Saves) {
@@ -799,8 +919,10 @@ class Player {
             if (index != p.row) { p.row = index; notice.clear(); }
             animateScroll(p.scroll, saveScroll(p.row), elapsed);
             if ((keys & KEY_A) || ((keys & KEY_TOUCH) && touch.py >= advanceY &&
-                touch.px >= footerChartEnd && touch.px < footerActionEnd))
-                push(Menu::SaveActions, slotName(gridSlot(index)));
+                touch.px >= footerChartEnd && touch.px < footerActionEnd)) {
+                if (atTitle) load(gridSlot(index), now);
+                else push(Menu::SaveActions, slotName(gridSlot(index)));
+            }
             return;
         }
         if (menu == Menu::BonusFilm) {
@@ -837,7 +959,7 @@ class Player {
         if (delta) { p.row = std::clamp(p.row + delta, 0, n - 1); notice.clear(); }
         const int chartOffset = std::lround(p.scroll);
         if (menu == Menu::Chart) followChart(p, elapsed);
-        if ((keys & KEY_A) || (saveSubmenu(menu) && (keys & KEY_TOUCH) && touch.py >= advanceY &&
+        if ((keys & KEY_A) || ((saveSubmenu(menu) || menu == Menu::Title) && (keys & KEY_TOUCH) && touch.py >= advanceY &&
             touch.px >= footerChartEnd && touch.px < footerActionEnd)) confirm(now);
         else if ((keys & KEY_TOUCH) && touch.px >= 12 && touch.px < 308 &&
                  touch.py >= listY && touch.py < listY + listRows * listPitch) {
@@ -849,8 +971,10 @@ class Player {
     std::string panelTitle() const {
         const auto& p = panels.back();
         switch (p.menu) {
+        case Menu::Title: return "人狼村之谜";
         case Menu::Main: return "菜单";
-        case Menu::NewGame: return "从头开始";
+        case Menu::NewGame: return atTitle ? "新游戏" : "从头开始";
+        case Menu::ExtrasHub: return "附赠与鉴赏";
         case Menu::Chapters: return "流程图";
         case Menu::Chart:
             for (const auto& chapter : ui.chapters) if (chapter.id == p.value) return chapter.title;
@@ -899,18 +1023,18 @@ class Player {
         const auto black = rgba(0, 0, 0);
         C2D_DrawRectSolid(0, 0, 0.7f, 400, saveTop, black);
         C2D_DrawRectSolid(0, saveBottom, 0.7f, 400, 240 - saveBottom, black);
-        font.draw("存档管理", 14, 9, white, 1.f, 0.8f);
+        font.draw(atTitle ? "读取存档" : "存档管理", 14, 9, white, 1.f, 0.8f);
         constexpr int viewport = saveBottom - saveTop;
         constexpr int height = (saveRows - 1) * savePitch + saveHeight;
         box(391, saveTop, 2, viewport, panel);
         box(391, saveTop + scroll * viewport / height, 2, viewport * viewport / height, muted);
     }
     void drawSaveControls(uint32_t white, uint32_t muted) const {
-        font.draw("存档管理", 14, 7, white);
+        font.draw(atTitle ? "读取存档" : "存档管理", 14, 7, white);
         font.draw("B 返回", 10, 215, white);
-        font.draw("A 选择", 116, 215, white);
-        font.draw("方向键 / 摇杆选择栏位", 15, 48, white);
-        if (selectedManagedSlot() == rl::Saves::autoSlot)
+        font.draw(atTitle ? "A 读取" : "A 选择", 116, 215, white);
+        font.draw(atTitle ? "方向键 / 摇杆选择要读取的存档" : "方向键 / 摇杆选择栏位", 15, 48, white);
+        if (!atTitle && selectedManagedSlot() == rl::Saves::autoSlot)
             font.draw("自动存档仅可读取", 15, 84, muted);
     }
     void drawDialogue(u64 now, uint32_t white, uint32_t muted) {
@@ -1070,9 +1194,13 @@ class Player {
         const auto& p = panels.back();
         if (p.menu != Menu::Chart) {
             font.draw(font.wrap(panelTitle(), 285).front(), 14, 7,
-                p.menu == Menu::HistoryLine ? rgba(143, 206, 241) : white);
-            font.draw(saveSubmenu(p.menu) ? "B 取消" : "B 返回", 10, 215, white);
-            if (saveSubmenu(p.menu)) font.draw("A 确认", 116, 215, white);
+                p.menu == Menu::HistoryLine ? rgba(143, 206, 241) : p.menu == Menu::Title ? accent : white);
+            if (p.menu == Menu::Title) {
+                drawActionLabel("选择", (footerChartEnd + footerActionEnd) / 2, white);
+            } else {
+                font.draw(saveSubmenu(p.menu) ? "B 取消" : "B 返回", 10, 215, white);
+                if (saveSubmenu(p.menu)) font.draw("A 确认", 116, 215, white);
+            }
         }
         if (p.menu == Menu::BonusFilm) {
             drawRoll(white);
@@ -1149,17 +1277,24 @@ class Player {
     }
 public:
     explicit Player(uint32_t baseline) : minLinearFree(linearSpaceFree()), initialLinearFree(baseline) {
+        const auto existing = slots.progress();
         if (!fullMedia) {
             std::ifstream file(content + "/stops.tsv");
             std::string script;
             int line;
             while (file >> script >> line) included.emplace(script, line);
             if (included.empty()) throw std::runtime_error("missing stops.tsv");
+            vm.progress = existing ? *existing : checkpoint.progress().value();
+            vm.load(checkpoint.slot(0).value());
+            step(svcGetSystemTick(), false);
+        } else if (std::ifstream(base + "/boot-checkpoint")) {
+            vm.progress = existing ? *existing : checkpoint.progress().value();
+            vm.load(checkpoint.slot(0).value());
+            step(svcGetSystemTick(), false);
+        } else {
+            if (existing) vm.progress = *existing;
+            enterTitle(svcGetSystemTick(), true);
         }
-        const auto existing = slots.progress();
-        vm.progress = existing ? *existing : checkpoint.progress().value();
-        vm.load(checkpoint.slot(0).value());
-        step(svcGetSystemTick(), false);
         aptHook(&hook, lifecycle, this);
     }
     ~Player() { aptUnhook(&hook); }
@@ -1190,7 +1325,8 @@ public:
             const auto playback = skip ? Movie::Update::End : movie.tick(now);
             if (playback != Movie::Update::Playing) {
                 movie.finish(skip ? "skip" : playback == Movie::Update::End ? "end" : "error");
-                proceed(now);
+                if (atTitle) audio.playBgm(17);
+                else proceed(now);
             }
             return;
         }
@@ -1294,26 +1430,40 @@ public:
             const bool dialogue = fullUi() && panels.empty() && !finished && event().kind == rl::Event::Dialogue;
             stage.draw(now, dialogue);
             if (dialogue) drawDialogue(now, white, muted);
+            else if (atTitle && (panels.empty() || panels.back().menu != Menu::Image)) {
+                int keyCount = 0, endingCount = 0;
+                for (int k = 1; k <= 20; ++k) keyCount += vm.progress.flags.count(k);
+                for (const auto& item : ui.items("ending")) endingCount += unlocked(Menu::Endings, item);
+                const std::string summary = "钥匙 " + std::to_string(keyCount) + "/20   结局 " +
+                    std::to_string(endingCount) + "/" + std::to_string(ui.items("ending").size());
+                font.draw(summary, 12, 220, muted, 1.f, 0.85f);
+                if (vm.progress.flags.count(71) && vm.progress.flags.count(1025)) {
+                    const auto mode = rl::utf8("暴露模式");
+                    font.draw(mode, 388 - font.width(mode), 220, accent, 1.f, 0.85f);
+                }
+            }
         }
         if (fullUi() && !movie.active()) {
             SlotMessage message;
-            if (panels.empty() && now < slotToastUntil) message = slotToast;
+            if ((panels.empty() || atTitle) && now < slotToastUntil) message = slotToast;
             if (message.text.empty() && !notice.empty()) message = {notice, noticeTone};
             if (!message.text.empty()) drawBanner(message, accent);
-            else if (panels.empty() && !audio.available) drawBanner({"DSP 未就绪"}, accent);
+            else if ((panels.empty() || atTitle) && !audio.available) drawBanner({"DSP 未就绪"}, accent);
         }
         C2D_TargetClear(lower, rgba(15, 21, 30));
         C2D_SceneBegin(lower);
         if (movie.active()) {
             box(0, 0, 320, 34, panel);
             box(0, advanceY, 320, 33, focus);
-            font.draw("影片  " + event().movie, 14, 7, white);
+            font.draw("影片  " + (atTitle ? std::string("OP") : event().movie), 14, 7, white);
             drawActionLabel("跳过", 160, white);
             return;
         }
         box(0, 0, 320, 34, panel);
         box(0, advanceY, 320, 33, panel);
-        if (!fullUi() || !panels.empty()) box(0, advanceY, footerChartEnd, 33, focus);
+        if (!fullUi() || (!panels.empty() && panels.back().menu != Menu::Title)) box(0, advanceY, footerChartEnd, 33, focus);
+        else if (!panels.empty() && panels.back().menu == Menu::Title)
+            box(footerChartEnd, advanceY, footerActionEnd - footerChartEnd, 33, focus);
         hits.clear();
         if (!panels.empty() && panels.back().menu == Menu::Saves) { drawSaveControls(white, muted); return; }
         if (!panels.empty()) { drawPanel(white, muted, accent, panel, focus); return; }
