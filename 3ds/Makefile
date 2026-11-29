@@ -39,7 +39,7 @@ $(APP).elf $(FULL_APP).elf:
 	$(ARM_CXX) $(ARM_FLAGS) -specs=3dsx.specs -Wl,--gc-sections,-Map,$(@:.elf=.map) $^ -L$(DEVKITPRO)/libctru/lib -lcitro2d -lcitro3d -lctru -lm -o $@
 
 $(APP).smdh: Makefile | build
-	smdhtool --create "Raging Loop Sample" "Native scenario runner" "RagingLoopRev" $(DEVKITPRO)/libctru/default_icon.png $@
+	smdhtool --create "Raging Loop Sample" "Native scenario runner" "RagingLoopRE" $(DEVKITPRO)/libctru/default_icon.png $@
 
 $(APP).3dsx: $(APP).elf $(APP).smdh
 	3dsxtool $< $@ --smdh=$(APP).smdh
@@ -49,9 +49,9 @@ build/cia-icon.png build/cia-banner.png build/cia-banner.wav: tools/cia-assets.p
 
 $(FULL_APP).smdh: Makefile build/cia-icon.png | build
 	@if command -v "$(BANNERTOOL)" >/dev/null; then \
-		"$(BANNERTOOL)" makesmdh -s "人狼村之谜" -l "人狼村之谜 Raging Loop" -p "RagingLoopRev" -i build/cia-icon.png -o $@; \
+		"$(BANNERTOOL)" makesmdh -s "人狼村之谜" -l "人狼村之谜 Raging Loop" -p "RagingLoopRE" -i build/cia-icon.png -o $@; \
 	else \
-		smdhtool --create "人狼村之谜" "Raging Loop (3DS)" "RagingLoopRev" build/cia-icon.png $@; \
+		smdhtool --create "人狼村之谜" "Raging Loop (3DS)" "RagingLoopRE" build/cia-icon.png $@; \
 	fi
 
 $(FULL_APP).3dsx: $(FULL_APP).elf $(FULL_APP).smdh

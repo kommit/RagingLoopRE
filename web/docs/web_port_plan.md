@@ -13,7 +13,7 @@
   - **内置脚本与索引包**：`globalgamemanagers`（`ResourceManager` 路径表）+ `resources.assets`（112 个 `TextAsset`、21,575 个 `AudioClip` 元数据、字体与 SpriteStudio Prefab）
   - **音频流包**：`resources.resource`（830.22 MiB，`FSB5` Ogg Vorbis，含 21,499 条语音 + 76 条 BGM/SE）
   - **外部明文图像/视频**：`StreamingAssets/`（角色立绘部件 `01`~`32`、背景 `background/`、弹窗 `popup/`、UI `ui/`、缩略图 `thumb/`、视频 `Movies/`）
-- **版权与仓库原则**：`RagingLoopRev` 代码库**不提交任何提取出的原版资产**，提取产物统一输出到 `.gitignore` 忽略的 `assets_extracted/` 目录中。
+- **版权与仓库原则**：`RagingLoopRE` 代码库**不提交任何提取出的原版资产**，提取产物统一输出到 `.gitignore` 忽略的 `assets_extracted/` 目录中。
 
 ---
 
@@ -22,7 +22,7 @@
 采用 **Monorepo（pnpm workspace）** 将“纯逻辑内核（解析器 + 状态机）”与“前端渲染层”彻底解耦，前期 100% 聚焦在无浏览器依赖、可纯 Node/Vitest 高速测试的 `@ragingloop/core` 上：
 
 ```text
-RagingLoopRev/web/
+RagingLoopRE/web/
 ├── docs/
 │   ├── resource_and_script_analysis.md   # 资源格式逆向报告
 │   └── web_port_plan.md                  # 本移植计划

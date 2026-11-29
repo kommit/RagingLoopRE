@@ -1,4 +1,4 @@
-# RagingLoopRev
+# RagingLoopRE
 
 《人狼村之谜》（Raging Loop）的非官方 Web 和 Nintendo 3DS 移植项目。Web 版使用 TypeScript 剧本引擎和 React、PixiJS 前端。3DS 版使用 C++ 剧本引擎，并用 TypeScript 版录制的路线做逐步对照测试。
 
