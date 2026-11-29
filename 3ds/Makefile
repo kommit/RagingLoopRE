@@ -9,9 +9,11 @@ HEADERS := $(wildcard core/*.hpp) core/ops.def
 APP := build/RagingLoopSample
 FULL_APP := build/RagingLoopFull
 SD := local/sdmc/3ds/RagingLoopSample
+MOVIE_PROFILE ?= small
+MOVIE_SOURCE ?= ../web/assets_extracted/streaming/Movies
 ARM_CORE = $(patsubst core/%.cpp,build/%.arm.o,$(wildcard core/*.cpp))
 
-.PHONY: all desktop core-ts record data test test-full package package-full full-audio full-graphics clean
+.PHONY: all desktop core-ts record data test test-full package package-full full-audio full-graphics full-font movie-checkpoint movie-test clean
 all: $(APP).3dsx
 
 build:
@@ -81,9 +83,35 @@ full-audio: build/encode-audio core-ts
 full-graphics: core-ts
 	DEVKITPRO=$(DEVKITPRO) node tools/full-graphics.mjs
 
+full-font: core-ts
+	DEVKITPRO=$(DEVKITPRO) node tools/full-graphics.mjs --font-only
+
 package-full: $(FULL_APP).3dsx test-full test full-audio full-graphics
 	build/replay local/full/chapters local/trace.tsv local/full/checkpoint local/full/desktop-save
 	node tools/package-full.mjs
+
+movie-checkpoint: core-ts desktop
+	node tools/record-movies.mjs
+	build/replay local/full/chapters local/movies/trace.tsv local/movies/checkpoint local/movies/scratch
+
+movie-test: $(FULL_APP).3dsx movie-checkpoint
+	python3 tools/movie-clips.py "$(MOVIE_SOURCE)" "local/movies/$(MOVIE_PROFILE)" --profile "$(MOVIE_PROFILE)"
+	@set -eu; \
+		source=local/full/sdmc/3ds/RagingLoopFull/data; \
+		test -f "$$source/content.id"; \
+		cmp "$$source/content.id" local/full/chapters/content.id; \
+		dest=$$(mktemp -d "local/movies/$(MOVIE_PROFILE)-azahar-XXXXXX"); \
+		app="$$dest/azahar-emu/sdmc/3ds/RagingLoopFull"; \
+		mkdir -p "$$app/data"; \
+		cp -al "$$source/." "$$app/data"; \
+		rm -r "$$app/data/checkpoint"; \
+		cp -r local/movies/checkpoint "$$app/data/checkpoint"; \
+		mkdir "$$app/data/movies"; \
+		cp "local/movies/$(MOVIE_PROFILE)/"*.rlm "$$app/data/movies/"; \
+		cp $(FULL_APP).3dsx "$$app/"; \
+		truncate -s 4096 "$$app/../dspfirm.cdc"; \
+		printf 'APPIMAGE_EXTRACT_AND_RUN=1 XDG_DATA_HOME="%s" azahar "%s"\n' \
+			"$$(realpath "$$dest")" "$$(realpath "$$app/RagingLoopFull.3dsx")"
 
 clean:
 	rm -rf build

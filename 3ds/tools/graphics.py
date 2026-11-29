@@ -1,4 +1,4 @@
-"""Build cropped PICA textures and 16px bitmap font pages from local inputs."""
+"""Build cropped PICA textures and bitmap font pages from local inputs."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -91,13 +91,14 @@ def images(pool):
 
 
 def font_pages(display=False):
+    size = 14 if full and not display else 16
     font_path = data["displayFont" if display else "font"]
     faces = []
     fallbacks = [] if display else data.get("fallbackFonts", [])
     for filename, index in [(font_path, 0), *fallbacks]:
         with TTFont(filename, fontNumber=index) as source:
             chars = source.getBestCmap()
-        faces.append((filename, ImageFont.truetype(filename, 16, index=index), chars))
+        faces.append((filename, ImageFont.truetype(filename, size, index=index), chars))
     glyphs = ([chr(cp) for cp in sorted(faces[0][2]) if chr(cp).isprintable()] if display
               else sorted(set(data["text"]) - {"\n", "\r", "\t"}))
     missing = [c for c in glyphs if not any(ord(c) in chars for _, _, chars in faces)]
@@ -126,16 +127,16 @@ def font_pages(display=False):
                 raise ValueError(f"Glyph advance exceeds cell: {char!r}")
             left, top, right, bottom = font.getbbox(char, anchor="ls")
             px = min(max(1, -left), cell - right)
-            baseline = min(max(20 if display else 16, -top), cell - bottom)
+            baseline = min(max(20 if display else size, -top), cell - bottom)
             if px + left < 0 or baseline + top < 0:
                 raise ValueError(f"Glyph bounds exceed cell: {char!r}")
             draw.text((x + px, y + baseline), char, font=font, fill=(255, 255, 255, 255), anchor="ls")
             prefix = f"{ord(char)}\t{page}\t" if full else f"{ord(char)}\t"
             glyph_rows.append(f"{prefix}{x}\t{y}\t{width}\n")
-        name = f"font-display-{page}" if display else f"font-{page}" if full else "font"
+        name = f"font-display-{page}" if display else f"font14-{page}" if full else "font"
         atlas.save(work / (name + ".png"))
         convert([work / (name + ".png")], name, "la4")
-    index = "font-display.tsv" if display else "font-pages.tsv" if full else "font.tsv"
+    index = "font-display.tsv" if display else "font14-pages.tsv" if full else "font.tsv"
     (output / index).write_text("".join(glyph_rows), encoding="ascii")
     return len(glyphs), page_count, fallback
 
@@ -166,9 +167,13 @@ def validate_textures(rows):
     return {name: size for name, (_, size) in sheets.items()}
 
 
+glyph_count, page_count, fallback = font_pages()
+if data.get("fontOnly"):
+    print(f"{glyph_count} glyphs at 14px in {page_count} page(s)")
+    sys.exit(0)
+
 with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1) if full else 1) as executor:
     rows = images(executor)
-glyph_count, page_count, fallback = font_pages()
 (output / "images.tsv").write_text(
     "".join("\t".join(map(str, row)) + "\n" for row in rows), encoding="utf-8")
 if full:
@@ -179,4 +184,4 @@ if full:
         "displayFontGlyphs": display_glyphs, "displayFontPages": display_pages, "displayFontCellPx": 32,
         "fallbackGlyphs": fallback, "linearBytesBySheet": sheets,
     }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-print(f"{len(rows)} texture entries, {glyph_count} glyphs at 16px in {page_count} page(s)")
+print(f"{len(rows)} texture entries, {glyph_count} glyphs at {14 if full else 16}px in {page_count} page(s)")

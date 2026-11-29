@@ -26,13 +26,16 @@ class Font {
     std::vector<Sheet> sheets;
     std::vector<C3D_Tex*> textures;
     std::map<char32_t, Glyph> glyphs;
+    bool native14 = false;
     const Glyph& glyph(char32_t c) const {
         const auto i = glyphs.find(c);
         return i == glyphs.end() ? glyphs.at(U'?') : i->second;
     }
 public:
     explicit Font(const std::string& root) {
-        std::ifstream index(root + "/font-pages.tsv");
+        std::ifstream index(root + "/font14-pages.tsv");
+        native14 = bool(index);
+        if (!native14) index.open(root + "/font-pages.tsv");
         const bool paged = bool(index);
         if (!paged) index.open(root + "/font.tsv");
         for (unsigned code; index >> code;) {
@@ -43,7 +46,7 @@ public:
             if (x < 0 || y < 0 || x + 20 > 1024 || y + 20 > 512 || w < 1 || w > 20)
                 throw std::runtime_error("invalid glyph bounds");
             if (page == sheets.size()) {
-                const auto file = paged ? "/font-" + std::to_string(page) + ".t3x" : "/font.t3x";
+                const auto file = paged ? (native14 ? "/font14-" : "/font-") + std::to_string(page) + ".t3x" : "/font.t3x";
                 sheets.push_back(loadSheet(root + file));
                 auto* texture = C2D_SpriteSheetGetImage(sheets.back().get(), 0).tex;
                 if (!texture || texture->width != 1024 || texture->height != 512)
@@ -57,6 +60,8 @@ public:
         }
         if (!index.eof() || !glyphs.count(U'?')) throw std::runtime_error("missing or invalid font index");
     }
+    bool hasNative14() const { return native14; }
+    float smallScale(float legacyScale) const { return native14 ? 12.f / 14.f : legacyScale; }
     std::vector<rl::TextLine> wrap(std::string_view text, int width) const {
         return rl::wrap(text, width, [&](char32_t c) { return glyph(c).advance; });
     }
@@ -68,9 +73,11 @@ public:
     void draw(const rl::TextLine& text, float x, float y, uint32_t color, float scale = 1, float depth = 0.5f) const {
         C2D_ImageTint tint;
         C2D_PlainImageTint(&tint, color, 1);
+        if (native14) y = std::round(y);
         for (const auto c : text) {
             const auto& g = glyph(c);
-            C2D_DrawImageAt({textures[g.page], &g.sub}, x - scale, y, depth, &tint, scale, scale);
+            const auto left = native14 ? std::round(x - scale) : x - scale;
+            C2D_DrawImageAt({textures[g.page], &g.sub}, left, y, depth, &tint, scale, scale);
             x += g.advance * scale;
         }
     }

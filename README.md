@@ -30,7 +30,7 @@ make -C 3ds test-full      # 单独运行全剧本桌面对照
 - 全量包位于 `3ds/local/full/RagingLoopFull-SD.zip`，从内置检查点启动，可继续游玩或从菜单选择「开端」。全量版支持双屏对白和日志、自动存档及九个手动档。
 - 真机上将 ZIP 解压到 SD 卡根目录，从 Homebrew Launcher 打开对应程序。模拟器中将 ZIP 解压到 Azahar 的虚拟 SD 卡根目录，再打开对应的 `.3dsx`。两种环境的 DSP 配置见 [3DS 构建与运行指南](3ds/README.md)。
 
-C++ 核心已完成从零钥匙到真结局及五篇番外的桌面对照。样段和全量包的多人转场、BGM 与对白并播已通过真机验收。全量前端的最新存档界面已在 Azahar 验证，仍待真机复测，OP、ED 和 LOOP 视频播放也待实现。验收记录见 [3DS 移植计划](web/docs/3ds_port_plan.md)。
+C++ 核心已完成从零钥匙到真结局及五篇番外的桌面对照。样段和全量包的多人转场、BGM 与对白并播已通过真机验收。全量前端的最新存档界面以及 OP、ED、LOOP 短片已在 Azahar 验证，仍待真机验收和全片测试。验收记录见 [3DS 移植计划](web/docs/3ds_port_plan.md)。
 
 ## 目录与文档
 

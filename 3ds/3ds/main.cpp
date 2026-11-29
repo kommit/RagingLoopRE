@@ -1,5 +1,6 @@
 #include "audio.hpp"
 #include "frontend.hpp"
+#include "movie.hpp"
 #include "save.hpp"
 #include "visuals.hpp"
 #include <3ds.h>
@@ -19,14 +20,17 @@ constexpr bool fullMedia = false;
 const std::string content = base + "/data";
 constexpr int pageRows = 7;
 constexpr int advanceY = 207;
+constexpr int footerChartEnd = 104, footerActionEnd = 212;
 constexpr int listRows = 5, listY = 38, listPitch = 33;
 constexpr int historyBottom = listY + listRows * listPitch, historyHeight = historyBottom - listY;
 constexpr int historyPadding = 6, historyLinePitch = 16, historyGap = 3;
-constexpr float dialogueScale = 14.f / 16.f, dialogueDepth = 0.98f;
+constexpr float dialogueDepth = 0.98f;
 constexpr int dialogueTop = 154, dialogueBottom = 232, portraitWidth = 70;
 constexpr int dialogueX = portraitWidth + 8, dialogueWidth = 400 - dialogueX - 16;
 constexpr int dialoguePitch = 16, upperPageRows = 4;
-constexpr float promptScale = 0.72f;
+constexpr int saveTop = 34, saveBottom = 230, saveHeight = 54, savePitch = 60, saveRows = 5;
+constexpr int mapLeft = 12, mapRight = 388, mapTop = 8, mapBottom = 196;
+constexpr int nodeWidth = 106, nodeHeight = 44, nodePitchX = 120, nodePitchY = 56;
 
 void box(int x, int y, int w, int h, uint32_t color) {
     C2D_DrawRectSolid(x, y, 0.1f, w, h, color);
@@ -39,6 +43,7 @@ class Player {
     Font font{content};
     StageView stage{content};
     Audio audio{content};
+    Movie movie;
     FrontendData ui{content};
     std::set<std::pair<std::string, int>> included;
     std::vector<rl::TextLine> pages;
@@ -69,13 +74,23 @@ class Player {
         Main, NewGame, Chapters, Chart, History, HistoryLine, Saves, Overwrite,
         Endings, Extras, Voices, Gallery, Image, Keys, Key, BonusFilm
     };
-    struct Panel { Menu menu; int row = 0; std::string value; float scroll = 0; };
+    struct Panel {
+        Menu menu;
+        int row = 0;
+        std::string value;
+        float scroll = 0, mapX = 0, mapY = 0;
+    };
     struct Row { std::string name; std::string status; bool enabled = true; };
     std::vector<Panel> panels;
     std::vector<Row> rows;
     std::vector<const rl::ChartNode*> chapterNodes;
+    int chartWidth = 0, chartHeight = 0;
     std::vector<rl::TextLine> panelText, cinema;
-    struct SlotCard { std::string location, timestamp; bool present = false, unreadable = false; };
+    struct SlotCard {
+        rl::TextLine location;
+        std::string timestamp;
+        bool present = false, unreadable = false;
+    };
     std::array<std::optional<SlotCard>, rl::Saves::manualCount + 1> slotCards;
     Speed speed = Speed::Normal;
     u64 nextAdvance = 0;
@@ -83,7 +98,7 @@ class Player {
     bool exit = false, replaying = false;
     std::string notice;
     enum class SlotTone { Hint, Success, Error };
-    struct SlotMessage { std::string text, timestamp{}; SlotTone tone = SlotTone::Hint; };
+    struct SlotMessage { rl::TextLine text; std::string timestamp{}; SlotTone tone = SlotTone::Hint; };
     SlotMessage slotToast;
     SlotTone noticeTone = SlotTone::Hint;
     u64 slotToastUntil = 0;
@@ -92,6 +107,7 @@ class Player {
 
     const rl::Event& event() const { return vm.event; }
     bool fullUi() const { return fullMedia && !ui.chapters.empty(); }
+    float dialogueScale() const { return font.hasNative14() ? 1.f : 14.f / 16.f; }
     int dialogueRows() const { return fullUi() ? upperPageRows : pageRows; }
     bool pausable() const {
         return !finished && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::ChoiceMenu);
@@ -99,7 +115,7 @@ class Player {
     void saveProgress() { slots.progress(vm.progress); }
     void mark(const std::string& message, SlotTone tone = SlotTone::Hint) { notice = message; noticeTone = tone; }
     static std::string slotName(int slot) {
-        return slot == rl::Saves::autoSlot ? "自动存档" : "槽位" + std::to_string(slot + 1);
+        return slot == rl::Saves::autoSlot ? "自动存档" : "栏位" + std::to_string(slot + 1);
     }
     static uint32_t slotColor(SlotTone tone, uint32_t accent) {
         if (tone == SlotTone::Success) return rgba(134, 227, 163);
@@ -114,8 +130,12 @@ class Player {
         return {};
     }
     static SlotCard describeSlot(const rl::Session& entry, const std::string& timestamp) {
-        return {!entry.saveLabel.empty() ? entry.saveLabel : !entry.chart.empty() ? entry.chart : entry.script,
-            timestamp, true, false};
+        auto location = rl::utf8(!entry.saveLabel.empty() ? entry.saveLabel : !entry.chart.empty() ? entry.chart : entry.script);
+        if (location.size() > 5) {
+            location.resize(4);
+            location += U'…';
+        }
+        return {std::move(location), timestamp, true, false};
     }
     SlotCard readSlotCard(int slot) const {
         try {
@@ -133,9 +153,9 @@ class Player {
     }
     SlotMessage slotSummary(int slot) {
         const auto& card = slotCard(slot);
-        const auto prefix = slotName(slot) + ": ";
-        if (card.unreadable) return {prefix + "读取失败"};
-        if (!card.present) return {prefix + "空槽位"};
+        const auto prefix = rl::utf8(slotName(slot) + ": ");
+        if (card.unreadable) return {prefix + U"读取失败"};
+        if (!card.present) return {prefix + U"EMPTY"};
         return {prefix + card.location, card.timestamp};
     }
     void announceSlot(SlotMessage message, u64 now) {
@@ -143,27 +163,43 @@ class Player {
         slotToastUntil = now + (SYSCLOCK_ARM11 / 2) * 3;
     }
     void announceSlot(const std::string& message, u64 now, SlotTone tone = SlotTone::Hint) {
-        announceSlot({message, {}, tone}, now);
+        announceSlot({rl::utf8(message), {}, tone}, now);
     }
     SlotMessage slotHint(u64 now) {
         if (now < slotToastUntil) return slotToast;
-        if (shoulder == KEY_L) return {"按X保存至" + slotName(saveSlot)};
+        if (shoulder == KEY_L) return {rl::utf8("按X保存至" + slotName(saveSlot))};
         if (shoulder == KEY_R) {
             const auto& card = slotCard(saveSlot);
-            if (card.unreadable) return {"读取失败", {}, SlotTone::Error};
-            if (!card.present) return {"槽位为空", {}, SlotTone::Error};
-            return {"按X从" + slotName(saveSlot) + "读取"};
+            if (card.unreadable) return {U"读取失败", {}, SlotTone::Error};
+            if (!card.present) return {U"EMPTY", {}, SlotTone::Error};
+            return {rl::utf8("按X从" + slotName(saveSlot) + "读取")};
         }
         return {};
     }
-    rl::TextLine fitPrompt(const std::string& message, int pixels) const {
-        auto text = rl::utf8(message);
-        if (font.width(text) * promptScale <= pixels) return text;
+    rl::TextLine ellipsize(rl::TextLine text, int pixels) const {
+        int width = font.width(text);
+        if (width <= pixels) return text;
         const rl::TextLine ending = U"…";
-        const int remaining = pixels / promptScale - font.width(ending);
-        for (int width = font.width(text); width > remaining && !text.empty(); text.pop_back())
+        const int remaining = pixels - font.width(ending);
+        while (width > remaining && !text.empty()) {
             width -= font.width(rl::TextLine(1, text.back()));
+            text.pop_back();
+        }
         return text + ending;
+    }
+    void centered(std::string_view text, int x, int y, uint32_t color, float depth = 0.5f) const {
+        const auto line = rl::utf8(text);
+        font.draw(line, x - font.width(line) / 2, y, color, 1.f, depth);
+    }
+    void drawBanner(const SlotMessage& message, uint32_t muted, uint32_t accent) const {
+        const auto time = rl::utf8(message.timestamp);
+        const int tail = time.empty() ? 0 : 9 + font.width(time);
+        const auto line = ellipsize(message.text, 356 - tail);
+        const int width = font.width(line);
+        const int left = (400 - width - tail) / 2;
+        C2D_DrawRectSolid(left - 12, 7, 0.97f, width + tail + 24, 26, rgba(12, 18, 28, 216));
+        font.draw(line, left, 11, slotColor(message.tone, accent), 1.f, 0.99f);
+        if (!time.empty()) font.draw(time, left + width + 9, 11, muted, 1.f, 0.99f);
     }
     void playMode(Speed next, u64 now) {
         if (next == Speed::Read && event().kind == rl::Event::Dialogue && !event().read)
@@ -211,10 +247,14 @@ class Player {
         notice.clear();
         if (fullUi() && e.kind == rl::Event::Dialogue && speed == Speed::Read && !e.read) speed = Speed::Normal;
         stage.set(vm.session.stage, e, now);
-        audio.state(vm.session.stage, e, requested, speed != Speed::Read);
-        audio.prefetch(vm.nextVoice());
+        if (fullMedia && e.kind == rl::Event::Movie && movie.open(content, e.movie, audio.available)) {
+            audio.reset();
+        } else {
+            audio.state(vm.session.stage, e, requested, speed != Speed::Read);
+            audio.prefetch(vm.nextVoice());
+        }
         if (e.kind == rl::Event::Dialogue)
-            pages = font.wrap(e.text, fullUi() ? static_cast<int>(dialogueWidth / dialogueScale) : 288);
+            pages = font.wrap(e.text, fullUi() ? static_cast<int>(dialogueWidth / dialogueScale()) : 288);
         if (fullUi()) {
             historyTouchY = -1;
             replayedHistory = -1;
@@ -302,7 +342,7 @@ class Player {
         }
         if (!saved) {
             slotCards[slot] = SlotCard{};
-            reportSlot(fullUi() ? "槽位为空" : "此槽没有存档", now, SlotTone::Error);
+            reportSlot("EMPTY", now, SlotTone::Error);
             return;
         }
         slotCards[slot] = describeSlot(*saved, timestamp);
@@ -401,12 +441,35 @@ class Player {
         current += (target - current) * (1.f - std::exp(-28.f * seconds));
         if (std::abs(target - current) < 0.3f) current = target;
     }
+    static int scrollTarget(int index, int pitch, int item, int viewport, int total) {
+        return std::clamp(index * pitch + (item - viewport) / 2, 0, std::max(0, total - viewport));
+    }
+    static int saveScroll(int row) {
+        return scrollTarget(row / 2, savePitch, saveHeight, saveBottom - saveTop, (saveRows - 1) * savePitch + saveHeight);
+    }
+    void followChart(Panel& p, u64 elapsed, bool immediate = false) {
+        if (chapterNodes.empty()) return;
+        const auto& node = *chapterNodes[p.row];
+        const int x = scrollTarget(node.col, nodePitchX, nodeWidth, mapRight - mapLeft, chartWidth);
+        const int y = scrollTarget(node.row, nodePitchY, nodeHeight, mapBottom - mapTop, chartHeight);
+        const int list = firstRow() * listPitch;
+        if (immediate) {
+            p.mapX = x;
+            p.mapY = y;
+            p.scroll = list;
+        } else {
+            animateScroll(p.mapX, x, elapsed);
+            animateScroll(p.mapY, y, elapsed);
+            animateScroll(p.scroll, list, elapsed);
+        }
+    }
     HistoryPreview previewHistory(int index) const {
         const auto& entry = history(index);
         HistoryPreview preview{{}, !entry.voice.empty()};
         size_t name = rl::utf8(entry.speaker).size();
         const auto label = entry.speaker.empty() ? entry.text : entry.speaker + "  " + entry.text;
-        const auto lines = font.wrap(label, preview.voiced ? 262 : 300);
+        const int width = font.hasNative14() ? (preview.voiced ? 246 : 286) : (preview.voiced ? 262 : 300);
+        const auto lines = font.wrap(label, width);
         for (size_t i = 0; i < std::min(lines.size(), preview.lines.size()); ++i) {
             const size_t split = std::min(name, lines[i].size());
             preview.lines[i] = {lines[i].substr(0, split), lines[i].substr(split)};
@@ -493,6 +556,7 @@ class Player {
     void refresh() {
         rows.clear();
         chapterNodes.clear();
+        chartWidth = chartHeight = 0;
         if (panels.empty()) return;
         const auto& p = panels.back();
         switch (p.menu) {
@@ -501,7 +565,8 @@ class Player {
                     {"存档管理", ""}, {"自动播放", speed == Speed::Auto ? "开启" : "关闭", !vm.session.autoModeLocked},
                     {"已读快进", speed == Speed::Read ? "开启" : "关闭", !vm.session.autoModeLocked},
                     {"钥匙", ""}, {"结局一览", ""}, {"番外", ""}, {"声优感言", ""}, {"画廊", ""},
-                    {"暴露模式", vm.progress.flags.count(1025) ? "开启" : "关闭", bool(vm.progress.flags.count(71))},
+                    {"暴露模式", !vm.progress.flags.count(71) ? "锁定" :
+                        vm.progress.flags.count(1025) ? "开启" : "关闭", bool(vm.progress.flags.count(71))},
                     {"退出程序", ""}};
             break;
         case Menu::NewGame:
@@ -518,6 +583,8 @@ class Player {
             for (const auto& node : vm.nodes) {
                 if (node.chart != p.value) continue;
                 chapterNodes.push_back(&node);
+                chartWidth = std::max(chartWidth, node.col * nodePitchX + nodeWidth);
+                chartHeight = std::max(chartHeight, node.row * nodePitchY + nodeHeight);
                 const auto id = std::to_string(node.row + 1) + "." + std::to_string(node.col + 1) + " ";
                 const bool enabled = vm.clickable(node);
                 std::string state = !enabled ? "锁定" : vm.session.chart == node.label ? "当前" :
@@ -547,6 +614,7 @@ class Player {
         for (int slot = 0; slot < static_cast<int>(slotCards.size()); ++slot) slotCards[slot] = readSlotCard(slot);
         push(Menu::Saves);
         panels.back().row = saveSlot + 1;
+        panels.back().scroll = saveScroll(panels.back().row);
     }
     void push(Menu menu, std::string value = {}) {
         historyTouchY = -1;
@@ -555,10 +623,12 @@ class Player {
         if (menu == Menu::Chapters)
             for (int i = 0; i < static_cast<int>(ui.chapters.size()); ++i)
                 if (ui.chapters[i].id == currentChapter()) panels.back().row = i;
-        if (menu == Menu::Chart)
+        if (menu == Menu::Chart) {
             for (int i = 0; i < static_cast<int>(chapterNodes.size()); ++i)
                 if (chapterNodes[i]->script == vm.session.script && chapterNodes[i]->label == vm.session.chart)
                     panels.back().row = i;
+            followChart(panels.back(), 0, true);
+        }
         if (menu == Menu::History && !rows.empty()) {
             auto& p = panels.back();
             p.scroll = historyTarget();
@@ -694,6 +764,7 @@ class Player {
             if (directions & KEY_DOWN) ++y;
             const int index = std::clamp(y, 0, 4) * 2 + std::clamp(x, 0, 1);
             if (index != p.row) { p.row = index; notice.clear(); }
+            animateScroll(p.scroll, saveScroll(p.row), elapsed);
             const int slot = gridSlot(index);
             if ((keys & (KEY_L | KEY_R)) == KEY_R) load(slot, now);
             if ((keys & (KEY_L | KEY_R)) == KEY_L) {
@@ -742,13 +813,17 @@ class Player {
         }
         const int n = rows.size();
         if (!n) return;
-        const int delta = (keys & KEY_UP) ? -1 : (keys & KEY_DOWN) ? 1 :
-            (keys & KEY_LEFT) ? -listRows : (keys & KEY_RIGHT) ? listRows : 0;
+        const auto directions = menu == Menu::Chart ? keys | repeat : keys;
+        const int delta = (directions & KEY_UP) ? -1 : (directions & KEY_DOWN) ? 1 :
+            (directions & KEY_LEFT) ? -listRows : (directions & KEY_RIGHT) ? listRows : 0;
         if (delta) { p.row = std::clamp(p.row + delta, 0, n - 1); notice.clear(); }
+        const int chartOffset = std::lround(p.scroll);
+        if (menu == Menu::Chart) followChart(p, elapsed);
         if (keys & KEY_A) confirm(now);
         else if ((keys & KEY_TOUCH) && touch.px >= 12 && touch.px < 308 &&
                  touch.py >= listY && touch.py < listY + listRows * listPitch) {
-            const int index = menu == Menu::History ? historyHit(touch.py, p.scroll) : firstRow() + (touch.py - listY) / listPitch;
+            const int index = menu == Menu::History ? historyHit(touch.py, p.scroll) :
+                menu == Menu::Chart ? (touch.py - listY + chartOffset) / listPitch : firstRow() + (touch.py - listY) / listPitch;
             if (index >= 0 && index < n) { p.row = index; confirm(now); }
         }
     }
@@ -781,30 +856,40 @@ class Player {
         return !panels.empty() && (panels.back().menu == Menu::Saves || panels.back().menu == Menu::Overwrite);
     }
     void drawSaveGrid(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus) const {
-        const int selectedSlot = panels[panels.size() - (panels.back().menu == Menu::Overwrite ? 2 : 1)].row;
-        font.draw("存档管理", 14, 7, white);
+        const auto& grid = panels[panels.size() - (panels.back().menu == Menu::Overwrite ? 2 : 1)];
+        const int scroll = std::lround(grid.scroll);
         for (int i = 0; i < static_cast<int>(slotCards.size()); ++i) {
             const auto& card = *slotCards[gridSlot(i)];
-            const int x = 12 + (i % 2) * 190, y = 32 + (i / 2) * 39;
-            const bool selected = i == selectedSlot;
-            box(x, y, 186, 35, selected ? focus : panel);
-            if (selected) box(x, y, 3, 35, accent);
-            font.draw(slotName(gridSlot(i)), x + 9, y, selected ? accent : white, 0.85f);
-            if (!card.timestamp.empty()) {
-                const auto timestamp = rl::utf8(card.timestamp);
-                const int width = font.width(timestamp);
-                const float scale = std::min(0.65f, 113.f / width);
-                font.draw(timestamp, x + 176 - width * scale, y + 2, muted, scale);
+            const int x = 10 + (i % 2) * 190, y = saveTop + (i / 2) * savePitch - scroll;
+            if (y >= saveBottom || y + saveHeight <= saveTop) continue;
+            const bool selected = i == grid.row;
+            box(x, y, 184, saveHeight, selected ? focus : panel);
+            if (selected) box(x, y, 3, saveHeight, accent);
+            font.draw(slotName(gridSlot(i)), x + 9, y + 4, selected ? accent : white);
+            const bool timestamped = card.timestamp.size() == 19;
+            if (timestamped) {
+                const auto date = rl::utf8(card.timestamp.substr(0, 10));
+                const auto time = rl::utf8(card.timestamp.substr(11));
+                font.draw(date, x + 175 - font.width(date), y + 4, muted);
+                font.draw(time, x + 175 - font.width(time), y + 23, muted);
             }
-            auto detail = font.wrap(card.present ? card.location : card.unreadable ? "读取失败" : "空槽位", 178);
-            font.draw(detail.front(), x + 9, y + 16,
-                card.present ? white : card.unreadable ? slotColor(SlotTone::Error, accent) : muted, 0.83f);
+            const auto detail = card.present ? card.location : card.unreadable ? U"读取失败" : U"EMPTY";
+            const auto color = card.present ? white : card.unreadable ? slotColor(SlotTone::Error, accent) : muted;
+            font.draw(detail, x + 9, y + 23, color);
         }
+        const auto black = rgba(0, 0, 0);
+        C2D_DrawRectSolid(0, 0, 0.7f, 400, saveTop, black);
+        C2D_DrawRectSolid(0, saveBottom, 0.7f, 400, 240 - saveBottom, black);
+        font.draw("存档管理", 14, 9, white, 1.f, 0.8f);
+        constexpr int viewport = saveBottom - saveTop;
+        constexpr int height = (saveRows - 1) * savePitch + saveHeight;
+        box(391, saveTop, 2, viewport, panel);
+        box(391, saveTop + scroll * viewport / height, 2, viewport * viewport / height, muted);
     }
     void drawSaveControls(uint32_t white, uint32_t muted, uint32_t accent, uint32_t focus) const {
         const auto& p = panels.back();
         font.draw("存档管理", 14, 7, white);
-        font.draw("B 返回", 10, 215, white, 0.87f);
+        font.draw("B 返回", 10, 215, white);
         if (p.menu == Menu::Overwrite) {
             font.draw("覆盖" + slotName(gridSlot(panels[panels.size() - 2].row)) + "？", 15, 49, white);
             for (int i = 0; i < 2; ++i) {
@@ -812,13 +897,12 @@ class Player {
                 if (p.row == i) box(12, y, 296, 31, focus);
                 font.draw(i == 0 ? "取消" : "覆盖", 20, y + 5, p.row == i ? accent : white);
             }
-            font.draw("A 确认", 116, 215, muted, 0.87f);
+            font.draw("A 确认", 116, 215, muted);
         } else {
-            font.draw("方向键 / 摇杆选择槽位", 15, 48, white);
+            font.draw("方向键 / 摇杆选择栏位", 15, 48, white);
             font.draw(p.row == 0 ? "自动存档仅可读取" : "L 保存", 15, 84, muted);
             font.draw("R 读取", 15, 111, muted);
         }
-        if (!notice.empty()) font.draw(notice, 15, 157, slotColor(noticeTone, accent), promptScale);
     }
     void drawDialogue(u64 now, uint32_t white, uint32_t muted) {
         constexpr float panelDepth = 0.93f;
@@ -826,9 +910,9 @@ class Player {
         C2D_DrawRectSolid(0, dialogueTop, panelDepth, 400, dialogueBottom - dialogueTop, rgba(12, 18, 28, 202));
         if (!event().speaker.empty()) {
             C2D_DrawRectSolid(nameX, nameY, panelDepth, nameWidth, nameHeight, rgba(21, 31, 47, 232));
-            const auto name = font.wrap(event().speaker, static_cast<int>((nameWidth - 12) / dialogueScale)).front();
-            const auto x = nameX + (nameWidth - font.width(name) * dialogueScale) / 2;
-            font.draw(name, x, nameY + 2, white, dialogueScale, dialogueDepth);
+            const auto name = font.wrap(event().speaker, static_cast<int>((nameWidth - 12) / dialogueScale())).front();
+            const auto x = nameX + (nameWidth - font.width(name) * dialogueScale()) / 2;
+            font.draw(name, x, nameY + 2, white, dialogueScale(), dialogueDepth);
         }
         stage.drawPortrait(now, portraitWidth, dialogueTop - 5, dialogueBottom);
         const int first = page * upperPageRows;
@@ -837,11 +921,11 @@ class Player {
         if (count > 1) {
             C2D_DrawRectSolid(350, nameY, panelDepth, 42, nameHeight, rgba(21, 31, 47, 232));
             font.draw(std::to_string(page + 1) + "/" + std::to_string(count), 359, nameY + 2,
-                muted, dialogueScale, dialogueDepth);
+                muted, 1.f, dialogueDepth);
         }
         for (int i = first; i < last; ++i)
             font.draw(pages[i], dialogueX, dialogueTop + 6 + (i - first) * dialoguePitch,
-                white, dialogueScale, dialogueDepth);
+                white, dialogueScale(), dialogueDepth);
     }
     void drawHistoryRow(const HistoryPreview& row, int y, uint32_t background, uint32_t white,
                         uint32_t voiceColor) const {
@@ -856,7 +940,7 @@ class Player {
         }
         for (int i = 0; i < row.lineCount(); ++i) {
             const auto& line = row.lines[i];
-            constexpr float scale = 0.85f;
+            const float scale = font.hasNative14() ? 1.f : 0.85f;
             const int baseline = y + historyPadding + i * historyLinePitch;
             font.draw(line.speaker, 19, baseline, rgba(143, 206, 241), scale, textDepth);
             font.draw(line.text, 19 + font.width(line.speaker) * scale, baseline, white, scale, textDepth);
@@ -887,16 +971,15 @@ class Player {
             drawHistoryRow(row, y, active ? focus : panel, white, active ? accent : muted);
         }
     }
-    void drawHistory(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus,
-                     bool showIndicators) {
+    void drawHistory(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus) {
         font.draw("日志", 14, 7, white);
-        if (showIndicators && notice.empty() && speed != Speed::Normal)
-            font.draw(speed == Speed::Auto ? "自动" : "快进", 154, 8, accent, 0.83f);
+        if (speed != Speed::Normal)
+            font.draw(speed == Speed::Auto ? "自动" : "快进", 154, 8, accent);
         if (historyPreviews.empty()) {
             font.draw("暂无记录", 18, 48, muted);
             return;
         }
-        if (showIndicators && historyMaxScroll() > 0) {
+        if (historyMaxScroll() > 0) {
             const int top = std::lround(historyScroll), bottom = top + historyHeight;
             int first = 0, last = 0;
             for (const auto& row : historyPreviews) {
@@ -904,63 +987,88 @@ class Player {
                 if (row.top < bottom) ++last;
             }
             font.draw(std::to_string(first + 1) + "-" + std::to_string(last) + "/" +
-                std::to_string(historyPreviews.size()), 232, 9, muted, 0.83f);
+                std::to_string(historyPreviews.size()), 232, 9, muted);
         }
         drawHistoryList(historyScroll, audio.voiceIdle() ? -1 : replayedHistory, white, muted, accent, panel, focus);
     }
-    void drawChartMap() const {
+    void drawChartMap(uint32_t white, uint32_t muted, uint32_t accent) const {
         if (chapterNodes.empty()) return;
         const auto& p = panels.back();
-        const auto& selected = *chapterNodes[p.row];
-        const int first = std::max(0, selected.row - 2);
-        const auto x = [&](int column) { return 59 + (column - std::max(0, selected.col - 1)) * 92; };
-        const auto y = [&](int row) { return 34 + (row - first) * 32; };
+        const auto* selected = chapterNodes[p.row];
+        const int offsetX = std::lround(p.mapX), offsetY = std::lround(p.mapY);
+        const auto x = [&](int col) { return mapLeft + nodeWidth / 2 + col * nodePitchX - offsetX; };
+        const auto y = [&](int row) { return mapTop + nodeHeight / 2 + row * nodePitchY - offsetY; };
         const auto line = [](float ax, float ay, float bx, float by) {
             const auto color = rgba(122, 150, 181);
-            C2D_DrawLine(ax, ay, color, bx, by, color, 2, 0.15f);
+            C2D_DrawLine(ax, ay, color, bx, by, color, 2, 0.08f);
         };
-        const auto found = ui.edges.find(p.value);
-        if (found != ui.edges.end()) for (const auto& edge : found->second) {
-            if (edge.row < first || edge.row >= first + 5 || !vm.progress.labels.count(edge.label)) continue;
-            const int px = x(edge.column), py = y(edge.row);
-            if (edge.type == 1 || edge.type == 4 || edge.type == 5) line(px, py + 11, px, py + 21);
-            if (edge.type == 2 || edge.type == 4 || edge.type == 5) {
-                if (!edge.blank) line(px, py + 11, px, py + 16);
-                line(px, py + 16, px + 92, py + 16);
+        if (const auto found = ui.edges.find(p.value); found != ui.edges.end()) {
+            for (const auto& edge : found->second) {
+                const int px = x(edge.column), py = y(edge.row);
+                if (px >= mapRight || px + nodePitchX < mapLeft || py >= mapBottom ||
+                    py + nodePitchY < mapTop || !vm.progress.labels.count(edge.label)) continue;
+                constexpr int start = nodeHeight / 2, middle = nodePitchY / 2, end = nodePitchY - start;
+                if (edge.type == 1 || edge.type == 4 || edge.type == 5) line(px, py + start, px, py + end);
+                if (edge.type == 2 || edge.type == 4 || edge.type == 5) {
+                    if (!edge.blank) line(px, py + start, px, py + middle);
+                    line(px, py + middle, px + nodePitchX, py + middle);
+                }
+                if (edge.type == 3) line(px, py + middle, px, py + end);
             }
-            if (edge.type == 3) line(px, py + 16, px, py + 21);
         }
         for (const auto* node : chapterNodes) {
-            if (node->row < first || node->row >= first + 6) continue;
-            const int px = x(node->col), py = y(node->row);
-            if (px < 0 || px >= 400) continue;
-            const bool highlight = node == &selected;
+            const int left = x(node->col) - nodeWidth / 2, top = y(node->row) - nodeHeight / 2;
+            if (left >= mapRight || left + nodeWidth <= mapLeft ||
+                top >= mapBottom || top + nodeHeight <= mapTop) continue;
+            const bool highlight = node == selected;
             const bool enabled = vm.clickable(*node);
-            box(px - 39, py - 11, 78, 22, highlight ? rgba(140, 103, 45) : rgba(33, 52, 73));
-            if (enabled) {
-                const auto title = font.wrap(node->label, 102);
-                font.draw(title.front(), px - 35, py - 7, rgba(242, 242, 248), 0.66f);
-            } else font.draw("?", px - 4, py - 8, rgba(164, 181, 197), 0.78f);
+            box(left, top, nodeWidth, nodeHeight, highlight ? rgba(95, 68, 32) : rgba(33, 52, 73));
+            if (highlight) box(left, top, 3, nodeHeight, accent);
+            if (!enabled) {
+                centered("锁定", x(node->col), top + 13, muted);
+                continue;
+            }
+            const auto title = font.wrap(node->label, nodeWidth - 12);
+            font.draw(title.front(), left + 6, top + (title.size() > 1 ? 4 : 13), white);
+            if (title.size() > 1)
+                font.draw(ellipsize(title[1] + (title.size() > 2 ? U"…" : U""), nodeWidth - 12), left + 6, top + 21, white);
         }
-        if (vm.clickable(selected) && !selected.badges.empty()) {
-            float left = 12;
-            for (const auto& [kind, key] : selected.badges) {
+        const auto black = rgba(0, 0, 0);
+        C2D_DrawRectSolid(0, 0, 0.7f, 400, mapTop, black);
+        C2D_DrawRectSolid(0, mapTop, 0.7f, mapLeft, mapBottom - mapTop, black);
+        C2D_DrawRectSolid(mapRight, mapTop, 0.7f, 400 - mapRight, mapBottom - mapTop, black);
+        C2D_DrawRectSolid(0, mapBottom, 0.7f, 400, 240 - mapBottom, black);
+        const bool enabled = vm.clickable(*selected);
+        const auto detail = ellipsize(rl::utf8(enabled ? selected->label : "尚未到达"), mapRight - mapLeft);
+        font.draw(detail, mapLeft, 201, enabled ? white : muted, 1.f, 0.8f);
+        if (enabled) {
+            int left = mapLeft;
+            for (const auto& [kind, key] : selected->badges) {
                 const bool held = vm.progress.flags.count(key);
                 const auto number = (key < 10 ? "0" : "") + std::to_string(key);
-                const auto label = (kind == "lock" ? "L" : "K") + number + (held ? "+" : "-");
-                font.draw(label, left, 216, held ? rgba(240, 196, 114) : rgba(164, 181, 197), 0.86f);
-                left += 44;
+                const auto label = rl::utf8((kind == "lock" ? "L" : "K") + number + (held ? "+" : "-"));
+                if (left + font.width(label) > mapRight) break;
+                font.draw(label, left, 219, held ? accent : muted, 1.f, 0.8f);
+                left += font.width(label) + 10;
             }
         }
     }
+    static uint32_t statusColor(const std::string& status, uint32_t muted, uint32_t accent) {
+        if (status == "当前" || status == "章节") return rgba(153, 212, 251);
+        if (status == "开启" || status.front() == '+') return rgba(134, 227, 163);
+        if (status == "锁定" || status.front() == '-') return rgba(255, 167, 154);
+        return status == "关闭" ? muted : accent;
+    }
     void drawPanel(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus) {
         const auto& p = panels.back();
-        font.draw(font.wrap(panelTitle(), 285).front(), 14, 7,
-            p.menu == Menu::HistoryLine ? rgba(143, 206, 241) : white);
-        font.draw("B 返回", 10, 215, white, 0.87f);
+        if (p.menu != Menu::Chart) {
+            font.draw(font.wrap(panelTitle(), 285).front(), 14, 7,
+                p.menu == Menu::HistoryLine ? rgba(143, 206, 241) : white);
+            font.draw("B 返回", 10, 215, white);
+        }
         if (p.menu == Menu::BonusFilm) {
             drawRoll(white);
-            font.draw("A 结束", 112, 215, muted, 0.87f);
+            font.draw("A 结束", 112, 215, muted);
             return;
         }
         if (p.menu == Menu::Image) {
@@ -971,33 +1079,51 @@ class Player {
             const int start = p.row * pageRows, end = std::min(start + pageRows, static_cast<int>(panelText.size()));
             for (int i = start; i < end; ++i) font.draw(panelText[i], 15, 41 + (i - start) * 20, white);
             if (p.menu == Menu::HistoryLine && !history(std::stoi(p.value)).voice.empty())
-                font.draw("A 重播语音", 112, 215, muted, 0.87f);
+                font.draw("A 重播语音", 112, 215, muted);
             font.draw(std::to_string(p.row + 1) + "/" + std::to_string((panelText.size() + pageRows - 1) / pageRows),
-                265, 215, muted, 0.87f);
+                265, 215, muted);
             return;
         }
         if (rows.empty()) {
             font.draw("暂无记录", 15, 46, muted);
             return;
         }
-        if (p.menu != Menu::Main)
-            font.draw(std::to_string(p.row + 1) + "/" + std::to_string(rows.size()), 248, 215, muted, 0.87f);
+        if (p.menu != Menu::Main && p.menu != Menu::Chart)
+            font.draw(std::to_string(p.row + 1) + "/" + std::to_string(rows.size()), 248, 215, muted);
         if (p.menu == Menu::History) {
             drawHistoryList(p.scroll, p.row, white, muted, accent, panel, focus);
             return;
         }
-        const int first = firstRow(), last = std::min(first + listRows, static_cast<int>(rows.size()));
+        const bool chart = p.menu == Menu::Chart;
+        const int offset = chart ? std::lround(p.scroll) : firstRow() * listPitch;
+        const int first = offset / listPitch;
+        const int last = std::min(first + listRows + (offset % listPitch != 0), static_cast<int>(rows.size()));
         for (int i = first; i < last; ++i) {
             const auto& row = rows[i];
-            const int y = listY + (i - first) * listPitch;
+            const int y = listY + i * listPitch - offset;
             box(12, y, 296, listPitch - 3, p.row == i ? focus : panel);
             if (p.row == i) box(12, y, 3, listPitch - 3, accent);
-            const float indent = p.menu == Menu::Chart ? 6 * std::min(chapterNodes[i]->col, 7) : 0;
-            const int width = (row.status.empty() ? 277 : 230) - indent;
+            const int indent = chart ? 6 * std::min(chapterNodes[i]->col, 7) : 0;
+            const auto status = rl::utf8(row.status);
+            const int statusWidth = font.width(status);
+            const int width = 278 - indent - (status.empty() ? 0 : statusWidth + 10);
             const auto text = font.wrap(row.name, width);
-            font.draw(text.front(), 20 + indent, y + (text.size() > 1 ? 0 : 5), row.enabled ? white : muted);
-            if (text.size() > 1) font.draw(text[1], 20 + indent, y + 15, row.enabled ? white : muted, 0.78f);
-            if (!row.status.empty()) font.draw(row.status, 263, y + 6, row.enabled ? accent : muted, 0.82f);
+            const auto color = row.enabled ? white : muted;
+            font.draw(text.front(), 20 + indent, y + (text.size() > 1 ? 0 : 5), color);
+            if (text.size() > 1)
+                font.draw(ellipsize(text[1] + (text.size() > 2 ? U"…" : U""), width), 20 + indent, y + 14, color);
+            if (!status.empty()) font.draw(status, 298 - statusWidth, y + 6, statusColor(row.status, muted, accent));
+        }
+        if (chart) {
+            const auto background = rgba(15, 21, 30);
+            C2D_DrawRectSolid(0, 0, 0.7f, 320, 34, panel);
+            C2D_DrawRectSolid(0, 34, 0.7f, 320, listY - 34, background);
+            C2D_DrawRectSolid(0, historyBottom, 0.7f, 320, advanceY - historyBottom, background);
+            C2D_DrawRectSolid(0, advanceY, 0.7f, 320, 33, panel);
+            C2D_DrawRectSolid(0, advanceY, 0.8f, footerChartEnd, 33, focus);
+            font.draw(font.wrap(panelTitle(), 285).front(), 14, 7, white, 1.f, 0.85f);
+            font.draw("B 返回", 10, 215, white, 1.f, 0.85f);
+            font.draw(std::to_string(p.row + 1) + "/" + std::to_string(rows.size()), 248, 215, muted, 1.f, 0.85f);
         }
     }
     static void lifecycle(APT_HookType hook, void* context) {
@@ -1005,10 +1131,12 @@ class Player {
         if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP) {
             p.paused = true;
             p.audio.pause(true);
+            p.movie.pause(true);
         } else if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) {
             p.paused = false;
             p.previousFrame = 0;
             p.audio.pause(false);
+            p.movie.pause(false);
         }
     }
 public:
@@ -1032,6 +1160,7 @@ public:
         saveProgress();
         std::ofstream out(base + "/metrics.tsv");
         audio.metrics(out);
+        movie.metrics(out);
         out << "max_frame_ms\t" << maxFrame * 1000.0 / SYSCLOCK_ARM11
             << "\nchapter_buffers_peak_bytes\t" << vm.chapterPeak
             << "\nlinear_growth_bytes\t" << initialLinearFree - minLinearFree
@@ -1046,19 +1175,29 @@ public:
         if (paused) return;
         touchPosition touch{};
         if (held & KEY_TOUCH) hidTouchRead(&touch);
+        const bool footer = (keys & KEY_TOUCH) && touch.py >= advanceY;
+        const bool touchAction = footer && touch.px >= footerChartEnd && touch.px < footerActionEnd;
+        if (movie.active()) {
+            const bool skip = (keys & (KEY_A | KEY_START)) || ((keys & KEY_TOUCH) && touch.py >= advanceY);
+            const auto playback = skip ? Movie::Update::End : movie.tick(now);
+            if (playback != Movie::Update::Playing) {
+                movie.finish(skip ? "skip" : playback == Movie::Update::End ? "end" : "error");
+                proceed(now);
+            }
+            return;
+        }
         if (fullUi()) {
             const auto next = held & (KEY_L | KEY_R);
             if (panels.empty() && next != shoulder && (next == KEY_L || next == KEY_R)) slotToastUntil = 0;
             shoulder = next;
-            const bool footer = (keys & KEY_TOUCH) && touch.py >= advanceY;
             if (!panels.empty()) { updatePanel(keys, repeat, touch, now, elapsed); return; }
             if (!cinema.empty()) {
-                if ((keys & (KEY_A | KEY_START)) || (footer && touch.px < 104) || tickRoll(elapsed))
+                if ((keys & (KEY_A | KEY_START)) || touchAction || tickRoll(elapsed))
                     proceed(now);
                 return;
             }
-            if ((keys & KEY_START) || (footer && touch.px >= 104 && touch.px < 212)) { push(Menu::Main); return; }
-            if ((keys & KEY_SELECT) || (footer && touch.px < 104)) { push(Menu::Chapters); return; }
+            if ((keys & KEY_START) || (footer && touch.px >= footerActionEnd)) { push(Menu::Main); return; }
+            if ((keys & KEY_SELECT) || (footer && touch.px < footerChartEnd)) { push(Menu::Chapters); return; }
             const auto slotKeys = keys & (KEY_DLEFT | KEY_DRIGHT);
             if (slotKeys == KEY_DLEFT || slotKeys == KEY_DRIGHT) {
                 const int count = rl::Saves::manualCount;
@@ -1080,8 +1219,7 @@ public:
                 if (updateHistory(keys | (repeat & (KEY_UP | KEY_DOWN)), held, touch, now)) return;
             }
         } else if (keys & KEY_START) { exit = true; return; }
-        const bool chartButton = (keys & KEY_SELECT) ||
-            ((keys & KEY_TOUCH) && touch.py >= advanceY && touch.px < 108);
+        const bool chartButton = !fullUi() && ((keys & KEY_SELECT) || (footer && touch.px < 108));
         if (chartButton) {
             if (chartOpen) chartOpen = false;
             else openChart();
@@ -1113,7 +1251,7 @@ public:
             const int n = choices.size();
             if (keys & KEY_UP) selected = (selected + n - 1) % n;
             if (keys & KEY_DOWN) selected = (selected + 1) % n;
-            if ((keys & KEY_A) || (fullUi() && (keys & KEY_TOUCH) && touch.py >= advanceY && touch.px >= 212))
+            if ((keys & KEY_A) || (fullUi() && touchAction))
                 choose(selected, now);
             else if ((keys & KEY_TOUCH) && touch.px >= 12 && touch.px < 308) {
                 for (const auto& hit : hits) {
@@ -1135,8 +1273,8 @@ public:
                     ((speed == Speed::Auto && audio.voiceIdle()) || (speed == Speed::Read && event().read));
                 const bool repeatAdvance = (repeat & KEY_A) &&
                     (!fullUi() || (event().kind == rl::Event::Dialogue && event().read));
-                const bool touchAdvance = (keys & KEY_TOUCH) && (fullUi() ? touch.py >= advanceY && touch.px >= 212
-                    : touch.py >= 40 && touch.py < advanceY);
+                const bool touchAdvance = fullUi() ? touchAction :
+                    (keys & KEY_TOUCH) && touch.py >= 40 && touch.py < advanceY;
                 if ((keys & KEY_A) || repeatAdvance || touchAdvance ||
                     (waitUntil && now >= waitUntil) || automatic) proceed(now);
             }
@@ -1151,39 +1289,46 @@ public:
         const auto focus = rgba(53, 73, 95);
         C2D_TargetClear(upper, rgba(0, 0, 0));
         C2D_SceneBegin(upper);
-        if (showingSaves()) drawSaveGrid(white, muted, accent, panel, focus);
-        else if (!panels.empty() && panels.back().menu == Menu::Chart) drawChartMap();
+        if (movie.active()) movie.draw();
+        else if (showingSaves()) drawSaveGrid(white, muted, accent, panel, focus);
+        else if (!panels.empty() && panels.back().menu == Menu::Chart) drawChartMap(white, muted, accent);
         else {
             const bool dialogue = fullUi() && panels.empty() && !finished && event().kind == rl::Event::Dialogue;
             stage.draw(now, dialogue);
             if (dialogue) drawDialogue(now, white, muted);
         }
+        if (fullUi() && !movie.active()) {
+            SlotMessage message;
+            if (panels.empty() && (pausable() || event().kind == rl::Event::Wait)) message = slotHint(now);
+            if (message.text.empty() && !notice.empty()) message = {rl::utf8(notice), {}, noticeTone};
+            if (!message.text.empty()) drawBanner(message, muted, accent);
+            else if (panels.empty() && !audio.available) drawBanner({U"DSP 未就绪"}, muted, accent);
+        }
         C2D_TargetClear(lower, rgba(15, 21, 30));
         C2D_SceneBegin(lower);
-        box(0, 0, 320, 34, panel);
-        box(0, advanceY, 320, 33, panel);
-        box(0, advanceY, 104, 33, focus);
-        hits.clear();
-        if (showingSaves()) { drawSaveControls(white, muted, accent, focus); return; }
-        if (!panels.empty()) {
-            drawPanel(white, muted, accent, panel, focus);
-            if (!notice.empty()) {
-                box(95, 5, 140, 23, panel);
-                font.draw(notice, 100, 7, accent, promptScale);
-            }
+        if (movie.active()) {
+            box(0, 0, 320, 34, panel);
+            box(0, advanceY, 320, 33, focus);
+            font.draw("影片  " + event().movie, 14, 7, white);
+            centered("A 跳过", 160, 215, white);
             return;
         }
-        const auto slotMessage = fullUi() && (pausable() || event().kind == rl::Event::Wait) ? slotHint(now) : SlotMessage{};
+        box(0, 0, 320, 34, panel);
+        box(0, advanceY, 320, 33, panel);
+        if (!fullUi() || !panels.empty()) box(0, advanceY, footerChartEnd, 33, focus);
+        hits.clear();
+        if (showingSaves()) { drawSaveControls(white, muted, accent, focus); return; }
+        if (!panels.empty()) { drawPanel(white, muted, accent, panel, focus); return; }
         if (fullUi()) {
-            font.draw("流程图", 10, 215, white, 0.87f);
-            font.draw("START 菜单", 116, 215, white, 0.87f);
-            const auto action = event().kind == rl::Event::ChoiceMenu ? "A 确认" : "A 继续";
-            box(212, advanceY, 108, 33, focus);
-            font.draw(action, 233, 215, white, 0.87f);
+            box(footerChartEnd, advanceY, footerActionEnd - footerChartEnd, 33, focus);
+            centered("流程图", footerChartEnd / 2, 215, white);
+            centered(event().kind == rl::Event::ChoiceMenu ? "A确认" : "A继续",
+                (footerChartEnd + footerActionEnd) / 2, 215, white);
+            centered("菜单", (footerActionEnd + 320) / 2, 215, white);
         } else {
-            font.draw(chartOpen ? "B 返回" : "SELECT 流程图", 10, 215, white, 0.87f);
-            font.draw("X 存  Y 读", 116, 215, muted, 0.87f);
-            font.draw("L/R 槽 " + std::to_string(saveSlot + 1), 231, 215, muted, 0.87f);
+            font.draw(chartOpen ? "B 返回" : "SELECT 流程图", 10, 215, white, font.smallScale(0.87f));
+            font.draw("X 存  Y 读", 116, 215, muted, font.smallScale(0.87f));
+            font.draw("L/R 槽 " + std::to_string(saveSlot + 1), 231, 215, muted, font.smallScale(0.87f));
         }
         if (chartOpen) {
             font.draw("流程图  C02_01", 14, 7, white);
@@ -1197,23 +1342,23 @@ public:
                 for (const auto& badge : node.badges) {
                     const bool held = vm.progress.flags.count(badge.second);
                     font.draw("KEY/0" + std::to_string(badge.second) + (held ? " 已取得" : " 未取得"),
-                              20, y + 22, held ? accent : muted, 0.80f);
+                              20, y + 22, held ? accent : muted, font.smallScale(0.80f));
                 }
             }
         } else if (finished) {
             font.draw("样段结束", 14, 7, accent);
             font.draw("可打开流程图回看，或读取存档。", 14, 52, white);
         } else if (fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait)) {
-            drawHistory(white, muted, accent, panel, focus, slotMessage.text.empty());
+            drawHistory(white, muted, accent, panel, focus);
         } else if (event().kind == rl::Event::Dialogue) {
             font.draw(event().speaker.empty() ? "剧情" : event().speaker, 14, 7, white);
-            if (speed != Speed::Normal) font.draw(speed == Speed::Auto ? "自动" : "快进", 273, 7, accent, 0.83f);
-            else if (event().read) font.draw("已读", 273, 7, muted, 0.83f);
+            if (speed != Speed::Normal) font.draw(speed == Speed::Auto ? "自动" : "快进", 273, 7, accent, font.smallScale(0.83f));
+            else if (event().read) font.draw("已读", 273, 7, muted, font.smallScale(0.83f));
             const int start = page * pageRows, end = std::min(start + pageRows, static_cast<int>(pages.size()));
             for (int i = start; i < end; ++i) font.draw(pages[i], 15, 43 + (i - start) * 21, white);
             if (pages.size() > pageRows) {
                 font.draw(std::to_string(page + 1) + "/" + std::to_string((pages.size() + pageRows - 1) / pageRows),
-                          270, 185, muted, 0.85f);
+                          270, 185, muted, font.smallScale(0.85f));
             }
         } else if (event().kind == rl::Event::ChoiceMenu) {
             font.draw("请选择  " + std::to_string(selected + 1) + "/" + std::to_string(choices.size()), 14, 7, white);
@@ -1235,8 +1380,8 @@ public:
                 if (i == selected) box(12, y, 3, h, accent);
                 for (int k = 0; k < lines; ++k)
                     font.draw(choices[i][k], 22, y + 2 + k * 19, opt.locked ? muted : white);
-                if (opt.locked) font.draw("锁定", 267, y + 2, accent, 0.83f);
-                else if (opt.done) font.draw("已选", 267, y + 2, muted, 0.83f);
+                if (opt.locked) font.draw("锁定", 267, y + 2, statusColor("锁定", muted, accent));
+                else if (opt.done) font.draw("已选", 267, y + 2, muted);
                 hits.push_back({y, y + h, i});
                 y += h + 3;
             }
@@ -1248,7 +1393,8 @@ public:
             if (!cinema.empty()) {
                 drawRoll(white);
                 box(0, advanceY, 320, 33, panel);
-                font.draw("A 跳过", 10, 215, white, 0.87f);
+                box(footerChartEnd, advanceY, footerActionEnd - footerChartEnd, 33, focus);
+                centered("A 跳过", (footerChartEnd + footerActionEnd) / 2, 215, white);
             } else {
                 font.draw(e.kind == rl::Event::Movie ? e.movie : e.kind == rl::Event::Bonus ? e.bonusScript : "",
                           14, 52, white);
@@ -1257,24 +1403,13 @@ public:
         } else {
             font.draw("演出中", 14, 7, muted);
         }
-        if (!slotMessage.text.empty()) {
-            const int x = event().kind == rl::Event::ChoiceMenu ? 104 : 70;
-            constexpr float timeScale = 0.61f;
-            const auto time = rl::utf8(slotMessage.timestamp);
-            const int space = time.empty() ? 0 : 6 + static_cast<int>(std::ceil(font.width(time) * timeScale));
-            const auto text = fitPrompt(slotMessage.text, 310 - x - space);
-            font.draw(text, x, 10, slotColor(slotMessage.tone, accent), promptScale);
-            if (!time.empty())
-                font.draw(time, x + font.width(text) * promptScale + 6, 11, muted, timeScale);
-        } else if (!notice.empty()) {
-            const bool historyVisible = fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait);
-            box(historyVisible ? 78 : 12, historyVisible ? 7 : 187, historyVisible ? 145 : 296, 19, panel);
-            font.draw(notice, historyVisible ? 82 : 16, historyVisible ? 9 : 187, slotColor(noticeTone, accent),
-                historyVisible ? promptScale : 0.81f);
-        } else if (!audio.available) {
-            const bool historyVisible = fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait);
-            font.draw("DSP 未就绪", historyVisible ? 82 : 15, historyVisible ? 9 : 187, muted,
-                historyVisible ? promptScale : 0.80f);
+        if (!fullUi()) {
+            if (!notice.empty()) {
+                box(12, 187, 296, 19, panel);
+                font.draw(notice, 16, 187, slotColor(noticeTone, accent), 0.81f);
+            } else if (!audio.available) {
+                font.draw("DSP 未就绪", 15, 187, muted, 0.80f);
+            }
         }
     }
 };

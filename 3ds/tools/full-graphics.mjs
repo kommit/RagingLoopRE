@@ -8,7 +8,8 @@ import { frontendRows } from './frontend.mjs';
 
 const codeDir = fileURLToPath(new URL('../', import.meta.url));
 const streaming = path.join(extracted, 'streaming');
-const destination = path.join(local, 'full/graphics');
+const fontOnly = process.argv.includes('--font-only');
+const destination = path.join(local, fontOnly ? 'full/font14' : 'full/graphics');
 fs.mkdirSync(path.dirname(destination), { recursive: true });
 const work = fs.mkdtempSync(path.join(local, 'full-graphics-'));
 
@@ -143,46 +144,56 @@ try {
     [process.env.SYMBOL_FALLBACK_FONT ?? '/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf', 0],
   ].filter(([font]) => fs.existsSync(font));
   const python = process.env.PYTHON ?? 'python3';
-  const unityDir = path.join(work, 'unity');
-  const game = process.env.GAME_DATA_DIR ?? path.dirname(fs.realpathSync(streaming));
-  const unity = spawnSync(python, [path.join(codeDir, 'tools/unity-textures.py'), game, unityDir],
-    { stdio: 'inherit' });
-  if (unity.error || unity.status !== 0) throw new Error('Embedded Unity texture extraction failed');
-  const unityReport = JSON.parse(fs.readFileSync(path.join(unityDir, 'index.json'), 'utf8'));
-  const images = new Map([...byPath].map(([name, key]) => [key, path.join(streaming, name)]));
-  const embedded = unityReport.images.map((image, index) => {
-    const key = 'p' + (byPath.size + index);
-    images.set(key, path.join(unityDir, image.file));
-    return [key, 'unity/' + image.file];
-  });
-  fs.writeFileSync(plan, JSON.stringify({
-    full: true, images: Object.fromEntries(images), untrimmedKeys: embedded.map(([key]) => key),
-    backgroundKeys: [...backgrounds], font: path.join(extracted, 'fonts/mgenplus-1p-regular.ttf'),
+  const tex3ds = path.join(process.env.DEVKITPRO ?? '/opt/devkitpro', 'tools/bin/tex3ds');
+  const fontPlan = {
+    full: true, fontOnly, font: path.join(extracted, 'fonts/mgenplus-1p-regular.ttf'),
     displayFont: path.join(extracted, 'fonts/neythal-regular.ttf'),
     fallbackFonts, text: [...glyphLocations.keys()].join(''), glyphLocations: Object.fromEntries(glyphLocations),
-  }));
-  const tex3ds = path.join(process.env.DEVKITPRO ?? '/opt/devkitpro', 'tools/bin/tex3ds');
-  const converted = spawnSync(python, [path.join(codeDir, 'tools/graphics.py'), plan, output, work, tex3ds],
-    { stdio: 'inherit' });
-  if (converted.error || converted.status !== 0) throw new Error('Graphics conversion failed');
-  const imageIndex = path.join(output, 'images.tsv');
-  const rows = new Map(fs.readFileSync(imageIndex, 'utf8').trimEnd().split('\n').map((line) => {
-    const [id, ...data] = line.split('\t');
-    return [id, data.join('\t')];
-  }));
-  assert.equal(rows.size, images.size);
-  fs.appendFileSync(imageIndex, aliases.map(([id, key]) => [id, rows.get(key)].join('\t')).join('\n') + '\n');
-  fs.writeFileSync(path.join(output, 'parts.tsv'), parts.map((row) => row.join('\t')).join('\n') + '\n');
-  fs.writeFileSync(path.join(output, 'effects.tsv'), spriteEffects.join('\n') + '\n');
-  fs.writeFileSync(path.join(output, 'image-sources.tsv'), [
-    ...[...byPath].map(([source, key]) => [key, source]), ...embedded,
-  ].map((row) => row.join('\t')).join('\n') + '\n');
-  fs.writeFileSync(path.join(output, 'image-reference-report.json'), JSON.stringify({
-    referenced: Object.fromEntries(Object.entries(referenced).map(([role, ids]) => [role, ids.size])),
-    absentRegistryImages: missing, missingRequiredImages: unexpected, bonusTextFiles: bonuses.length,
-    streamingImages: byPath.size, embeddedUnityTextures: unityReport.images.length,
-    emptyUnityFontTextures: unityReport.emptyFontTextures.length,
-  }, null, 2) + '\n');
+  };
+  function convertGraphics(settings) {
+    fs.writeFileSync(plan, JSON.stringify(settings));
+    const converted = spawnSync(python, [path.join(codeDir, 'tools/graphics.py'), plan, output, work, tex3ds],
+      { stdio: 'inherit' });
+    if (converted.error || converted.status !== 0) throw new Error('Graphics conversion failed');
+  }
+  if (fontOnly) {
+    convertGraphics(fontPlan);
+  } else {
+    const unityDir = path.join(work, 'unity');
+    const game = process.env.GAME_DATA_DIR ?? path.dirname(fs.realpathSync(streaming));
+    const unity = spawnSync(python, [path.join(codeDir, 'tools/unity-textures.py'), game, unityDir],
+      { stdio: 'inherit' });
+    if (unity.error || unity.status !== 0) throw new Error('Embedded Unity texture extraction failed');
+    const unityReport = JSON.parse(fs.readFileSync(path.join(unityDir, 'index.json'), 'utf8'));
+    const images = new Map([...byPath].map(([name, key]) => [key, path.join(streaming, name)]));
+    const embedded = unityReport.images.map((image, index) => {
+      const key = 'p' + (byPath.size + index);
+      images.set(key, path.join(unityDir, image.file));
+      return [key, 'unity/' + image.file];
+    });
+    convertGraphics({
+      ...fontPlan, images: Object.fromEntries(images), untrimmedKeys: embedded.map(([key]) => key),
+      backgroundKeys: [...backgrounds],
+    });
+    const imageIndex = path.join(output, 'images.tsv');
+    const rows = new Map(fs.readFileSync(imageIndex, 'utf8').trimEnd().split('\n').map((line) => {
+      const [id, ...data] = line.split('\t');
+      return [id, data.join('\t')];
+    }));
+    assert.equal(rows.size, images.size);
+    fs.appendFileSync(imageIndex, aliases.map(([id, key]) => [id, rows.get(key)].join('\t')).join('\n') + '\n');
+    fs.writeFileSync(path.join(output, 'parts.tsv'), parts.map((row) => row.join('\t')).join('\n') + '\n');
+    fs.writeFileSync(path.join(output, 'effects.tsv'), spriteEffects.join('\n') + '\n');
+    fs.writeFileSync(path.join(output, 'image-sources.tsv'), [
+      ...[...byPath].map(([source, key]) => [key, source]), ...embedded,
+    ].map((row) => row.join('\t')).join('\n') + '\n');
+    fs.writeFileSync(path.join(output, 'image-reference-report.json'), JSON.stringify({
+      referenced: Object.fromEntries(Object.entries(referenced).map(([role, ids]) => [role, ids.size])),
+      absentRegistryImages: missing, missingRequiredImages: unexpected, bonusTextFiles: bonuses.length,
+      streamingImages: byPath.size, embeddedUnityTextures: unityReport.images.length,
+      emptyUnityFontTextures: unityReport.emptyFontTextures.length,
+    }, null, 2) + '\n');
+  }
   fs.rmSync(destination, { force: true, recursive: true });
   fs.renameSync(output, destination);
 } finally {

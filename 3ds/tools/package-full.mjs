@@ -78,9 +78,9 @@ const parts = new Map(tsv(graphicsDir, 'parts.tsv').map(([id, role, index, image
 const absentParts = new Map(imageRefs.absentRegistryImages.filter((entry) => entry.index !== undefined)
   .map((entry) => [[entry.id, entry.role, entry.index].join(':'), entry.asset]));
 const observedMissing = new Map();
-const font = new Set(tsv(graphicsDir, 'font-pages.tsv').map(([cp]) => Number(cp)));
+const font = new Set(tsv(graphicsDir, 'font14-pages.tsv').map(([cp]) => Number(cp)));
 assert.equal(font.size, texture.glyphs);
-const fontBytes = Object.entries(texture.linearBytesBySheet).filter(([name]) => /^font-\d+$/.test(name))
+const fontBytes = Object.entries(texture.linearBytesBySheet).filter(([name]) => /^font14-\d+$/.test(name))
   .reduce((sum, [, size]) => sum + size, 0);
 let stagePeak = { bytes: 0 };
 let stops = 0;
