@@ -4,6 +4,7 @@
 #include "visuals.hpp"
 #include <3ds.h>
 #include <citro2d.h>
+#include <ctime>
 #include <fstream>
 #include <stdexcept>
 
@@ -25,6 +26,7 @@ constexpr float dialogueScale = 14.f / 16.f, dialogueDepth = 0.98f;
 constexpr int dialogueTop = 154, dialogueBottom = 232, portraitWidth = 70;
 constexpr int dialogueX = portraitWidth + 8, dialogueWidth = 400 - dialogueX - 16;
 constexpr int dialoguePitch = 16, upperPageRows = 4;
+constexpr float promptScale = 0.72f;
 
 void box(int x, int y, int w, int h, uint32_t color) {
     C2D_DrawRectSolid(x, y, 0.1f, w, h, color);
@@ -63,18 +65,29 @@ class Player {
     bool historyDragged = false;
     bool chartOpen = false, finished = false, paused = false;
     enum class Speed { Normal, Auto, Read };
-    enum class Menu { Main, NewGame, Chapters, Chart, History, HistoryLine, Endings, Extras, Voices, Gallery, Image, Keys, Key, BonusFilm };
+    enum class Menu {
+        Main, NewGame, Chapters, Chart, History, HistoryLine, Saves, Overwrite,
+        Endings, Extras, Voices, Gallery, Image, Keys, Key, BonusFilm
+    };
     struct Panel { Menu menu; int row = 0; std::string value; float scroll = 0; };
     struct Row { std::string name; std::string status; bool enabled = true; };
     std::vector<Panel> panels;
     std::vector<Row> rows;
     std::vector<const rl::ChartNode*> chapterNodes;
     std::vector<rl::TextLine> panelText, cinema;
+    struct SlotCard { std::string location, timestamp; bool present = false, unreadable = false; };
+    std::array<std::optional<SlotCard>, rl::Saves::manualCount + 1> slotCards;
     Speed speed = Speed::Normal;
     u64 nextAdvance = 0;
     float cinemaOffset = 0, cinemaSpeed = 0;
     bool exit = false, replaying = false;
     std::string notice;
+    enum class SlotTone { Hint, Success, Error };
+    struct SlotMessage { std::string text, timestamp{}; SlotTone tone = SlotTone::Hint; };
+    SlotMessage slotToast;
+    SlotTone noticeTone = SlotTone::Hint;
+    u64 slotToastUntil = 0;
+    u32 shoulder = 0;
     aptHookCookie hook{};
 
     const rl::Event& event() const { return vm.event; }
@@ -84,7 +97,74 @@ class Player {
         return !finished && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::ChoiceMenu);
     }
     void saveProgress() { slots.progress(vm.progress); }
-    void mark(const std::string& message) { notice = message; }
+    void mark(const std::string& message, SlotTone tone = SlotTone::Hint) { notice = message; noticeTone = tone; }
+    static std::string slotName(int slot) {
+        return slot == rl::Saves::autoSlot ? "自动存档" : "槽位" + std::to_string(slot + 1);
+    }
+    static uint32_t slotColor(SlotTone tone, uint32_t accent) {
+        if (tone == SlotTone::Success) return rgba(134, 227, 163);
+        if (tone == SlotTone::Error) return rgba(255, 145, 145);
+        return accent;
+    }
+    static std::string timestampNow() {
+        const auto now = std::time(nullptr);
+        const auto* local = now > 0 ? std::localtime(&now) : nullptr;
+        char text[20]{};
+        if (local && std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", local) == 19) return text;
+        return {};
+    }
+    static SlotCard describeSlot(const rl::Session& entry, const std::string& timestamp) {
+        return {!entry.saveLabel.empty() ? entry.saveLabel : !entry.chart.empty() ? entry.chart : entry.script,
+            timestamp, true, false};
+    }
+    SlotCard readSlotCard(int slot) const {
+        try {
+            std::string timestamp;
+            if (const auto entry = slots.slot(slot, &timestamp)) return describeSlot(*entry, timestamp);
+        } catch (const std::runtime_error&) {
+            return {{}, {}, false, true};
+        }
+        return {};
+    }
+    const SlotCard& slotCard(int slot) {
+        auto& card = slotCards[slot];
+        if (!card) card = readSlotCard(slot);
+        return *card;
+    }
+    SlotMessage slotSummary(int slot) {
+        const auto& card = slotCard(slot);
+        const auto prefix = slotName(slot) + ": ";
+        if (card.unreadable) return {prefix + "读取失败"};
+        if (!card.present) return {prefix + "空槽位"};
+        return {prefix + card.location, card.timestamp};
+    }
+    void announceSlot(SlotMessage message, u64 now) {
+        slotToast = std::move(message);
+        slotToastUntil = now + (SYSCLOCK_ARM11 / 2) * 3;
+    }
+    void announceSlot(const std::string& message, u64 now, SlotTone tone = SlotTone::Hint) {
+        announceSlot({message, {}, tone}, now);
+    }
+    SlotMessage slotHint(u64 now) {
+        if (now < slotToastUntil) return slotToast;
+        if (shoulder == KEY_L) return {"按X保存至" + slotName(saveSlot)};
+        if (shoulder == KEY_R) {
+            const auto& card = slotCard(saveSlot);
+            if (card.unreadable) return {"读取失败", {}, SlotTone::Error};
+            if (!card.present) return {"槽位为空", {}, SlotTone::Error};
+            return {"按X从" + slotName(saveSlot) + "读取"};
+        }
+        return {};
+    }
+    rl::TextLine fitPrompt(const std::string& message, int pixels) const {
+        auto text = rl::utf8(message);
+        if (font.width(text) * promptScale <= pixels) return text;
+        const rl::TextLine ending = U"…";
+        const int remaining = pixels / promptScale - font.width(ending);
+        for (int width = font.width(text); width > remaining && !text.empty(); text.pop_back())
+            width -= font.width(rl::TextLine(1, text.back()));
+        return text + ending;
+    }
     void playMode(Speed next, u64 now) {
         if (next == Speed::Read && event().kind == rl::Event::Dialogue && !event().read)
             next = Speed::Normal;
@@ -168,12 +248,27 @@ class Player {
         minLinearFree = std::min(minLinearFree, linearSpaceFree());
         applicationPeak = std::max(applicationPeak, osGetMemRegionUsed(MEMREGION_APPLICATION));
     }
-    void step(u64 now) {
+    void step(u64 now, bool allowAutoSave = true) {
         audio.cancelVoice();
         const auto keys = vm.progress.flags;
         const auto bonuses = vm.progress.bonuses.size();
-        vm.step();
-        if (vm.progress.flags != keys || vm.progress.bonuses.size() != bonuses) saveProgress();
+        const auto& e = vm.step();
+        const bool changed = vm.progress.flags != keys || vm.progress.bonuses.size() != bonuses;
+        const bool requested = fullUi() && allowAutoSave && e.kind == rl::Event::Dialogue &&
+            std::any_of(e.effects.begin(), e.effects.end(), [](const rl::Effect& effect) {
+                return effect.type == "auto_save_requested";
+            });
+        if (requested) {
+            try {
+                saveProgress();
+                const auto entry = vm.capture();
+                const auto timestamp = timestampNow();
+                slots.slot(rl::Saves::autoSlot, entry, timestamp);
+                slotCards[rl::Saves::autoSlot] = describeSlot(entry, timestamp);
+            } catch (const std::runtime_error&) {
+                announceSlot("自动存档失败", svcGetSystemTick(), SlotTone::Error);
+            }
+        } else if (changed) saveProgress();
         show(now);
     }
     void proceed(u64 now) {
@@ -195,18 +290,33 @@ class Player {
         step(now);
     }
     void load(int slot, u64 now) {
-        const auto saved = slots.slot(slot);
-        if (!saved) { mark("此槽没有存档"); return; }
+        std::optional<rl::Session> saved;
+        std::string timestamp;
+        try {
+            saved = slots.slot(slot, &timestamp);
+        } catch (const std::runtime_error&) {
+            if (!fullUi()) throw;
+            slotCards[slot] = SlotCard{{}, {}, false, true};
+            reportSlot("读取失败", now, SlotTone::Error);
+            return;
+        }
+        if (!saved) {
+            slotCards[slot] = SlotCard{};
+            reportSlot(fullUi() ? "槽位为空" : "此槽没有存档", now, SlotTone::Error);
+            return;
+        }
+        slotCards[slot] = describeSlot(*saved, timestamp);
+        vm.load(*saved);
         audio.reset();
         if (fullUi()) {
             panels.clear();
             resetHistory();
             speed = saved->autoModeLocked ? Speed::Auto : Speed::Normal;
+            if (slot != rl::Saves::autoSlot) saveSlot = slot;
         }
-        vm.load(*saved);
         finished = false;
-        step(now);
-        mark("已读取");
+        step(now, false);
+        reportSlot(fullUi() ? "读取自" + slotName(slot) : "已读取", svcGetSystemTick(), SlotTone::Success);
     }
     void openChart() {
         chartOpen = true;
@@ -234,13 +344,30 @@ class Player {
         vm.start(script, label, ending);
         step(now);
     }
-    void save() {
-        if (!pausable()) { mark("请在台词或选项处存档"); return; }
+    void reportSlot(const std::string& message, u64 now, SlotTone tone) {
+        if (fullUi() && panels.empty()) announceSlot(message, now, tone);
+        else mark(message, tone);
+    }
+    void save(int slot, u64 now) {
+        if (!pausable()) { reportSlot("请在台词或选项处存档", now, SlotTone::Error); return; }
         auto entry = vm.capture();
         if (!fullUi()) entry.history.clear();
-        slots.slot(saveSlot, entry);
-        saveProgress();
-        mark("已保存");
+        const auto timestamp = fullUi() ? timestampNow() : "";
+        try {
+            saveProgress();
+            slots.slot(slot, entry, timestamp);
+        } catch (const std::runtime_error&) {
+            if (!fullUi()) throw;
+            reportSlot("保存失败", svcGetSystemTick(), SlotTone::Error);
+            return;
+        }
+        if (!panels.empty()) {
+            panels.clear();
+            schedule(svcGetSystemTick());
+        }
+        saveSlot = slot;
+        slotCards[slot] = describeSlot(entry, timestamp);
+        reportSlot(fullUi() ? "保存至" + slotName(slot) : "已保存", svcGetSystemTick(), SlotTone::Success);
     }
     std::string currentChapter() const {
         for (const auto& node : vm.nodes)
@@ -371,7 +498,7 @@ class Player {
         switch (p.menu) {
         case Menu::Main:
             rows = {{"返回剧情", "", !finished}, {"从头开始", ""}, {"流程图", ""}, {"日志", ""},
-                    {"存档", "", pausable()}, {"读档", ""}, {"自动播放", speed == Speed::Auto ? "开启" : "关闭", !vm.session.autoModeLocked},
+                    {"存档管理", ""}, {"自动播放", speed == Speed::Auto ? "开启" : "关闭", !vm.session.autoModeLocked},
                     {"已读快进", speed == Speed::Read ? "开启" : "关闭", !vm.session.autoModeLocked},
                     {"钥匙", ""}, {"结局一览", ""}, {"番外", ""}, {"声优感言", ""}, {"画廊", ""},
                     {"暴露模式", vm.progress.flags.count(1025) ? "开启" : "关闭", bool(vm.progress.flags.count(71))},
@@ -414,6 +541,12 @@ class Player {
             break;
         default: break;
         }
+    }
+    static int gridSlot(int index) { return index == 0 ? rl::Saves::autoSlot : index - 1; }
+    void openSaves() {
+        for (int slot = 0; slot < static_cast<int>(slotCards.size()); ++slot) slotCards[slot] = readSlotCard(slot);
+        push(Menu::Saves);
+        panels.back().row = saveSlot + 1;
     }
     void push(Menu menu, std::string value = {}) {
         historyTouchY = -1;
@@ -462,27 +595,26 @@ class Player {
             case 1: push(Menu::NewGame); break;
             case 2: push(Menu::Chapters); break;
             case 3: push(Menu::History); break;
-            case 4: save(); break;
-            case 5: load(saveSlot, now); break;
-            case 6:
+            case 4: openSaves(); break;
+            case 5:
                 playMode(speed == Speed::Auto ? Speed::Normal : Speed::Auto, now);
                 refresh();
                 break;
-            case 7:
+            case 6:
                 playMode(speed == Speed::Read ? Speed::Normal : Speed::Read, now);
                 refresh();
                 break;
-            case 8: push(Menu::Keys); break;
-            case 9: push(Menu::Endings); break;
-            case 10: push(Menu::Extras); break;
-            case 11: push(Menu::Voices); break;
-            case 12: push(Menu::Gallery); break;
-            case 13:
+            case 7: push(Menu::Keys); break;
+            case 8: push(Menu::Endings); break;
+            case 9: push(Menu::Extras); break;
+            case 10: push(Menu::Voices); break;
+            case 11: push(Menu::Gallery); break;
+            case 12:
                 if (!vm.progress.flags.erase(1025)) vm.progress.flags.insert(1025);
                 saveProgress();
                 refresh();
                 break;
-            case 14: exit = true; break;
+            case 13: exit = true; break;
             }
             return;
         }
@@ -546,17 +678,41 @@ class Player {
         cinemaOffset += cinemaSpeed * std::min(0.1, elapsed / double(SYSCLOCK_ARM11));
         return cinemaOffset >= cinema.size() * 22.f + 145.f && audio.voiceIdle();
     }
-    void updatePanel(u32 keys, touchPosition touch, u64 now, u64 elapsed) {
+    void updatePanel(u32 keys, u32 repeat, touchPosition touch, u64 now, u64 elapsed) {
         const auto menu = panels.back().menu;
         if ((keys & (KEY_B | KEY_START)) || ((keys & KEY_TOUCH) && touch.py >= advanceY && touch.px < 104)) {
             if (panels.size() != 1 || !finished || menu != Menu::Main) pop(now);
             return;
         }
-        if (menu == Menu::Main) {
-            if (keys & KEY_L) saveSlot = 0;
-            if (keys & KEY_R) saveSlot = 1;
-            if (keys & KEY_X) { save(); return; }
-            if (keys & KEY_Y) { load(saveSlot, now); return; }
+        if (menu == Menu::Saves) {
+            auto& p = panels.back();
+            const auto directions = keys | repeat;
+            int x = p.row % 2, y = p.row / 2;
+            if (directions & KEY_LEFT) --x;
+            if (directions & KEY_RIGHT) ++x;
+            if (directions & KEY_UP) --y;
+            if (directions & KEY_DOWN) ++y;
+            const int index = std::clamp(y, 0, 4) * 2 + std::clamp(x, 0, 1);
+            if (index != p.row) { p.row = index; notice.clear(); }
+            const int slot = gridSlot(index);
+            if ((keys & (KEY_L | KEY_R)) == KEY_R) load(slot, now);
+            if ((keys & (KEY_L | KEY_R)) == KEY_L) {
+                if (slot == rl::Saves::autoSlot) mark("自动存档仅可读取");
+                else if (!pausable()) mark("请在台词或选项处存档");
+                else if (slotCard(slot).present || slotCard(slot).unreadable) push(Menu::Overwrite);
+                else save(slot, now);
+            }
+            return;
+        }
+        if (menu == Menu::Overwrite) {
+            auto& p = panels.back();
+            if (keys & (KEY_UP | KEY_LEFT)) p.row = 0;
+            if (keys & (KEY_DOWN | KEY_RIGHT)) p.row = 1;
+            if (keys & KEY_A) {
+                if (p.row == 0) pop(now);
+                else save(gridSlot(panels[panels.size() - 2].row), now);
+            }
+            return;
         }
         if (menu == Menu::BonusFilm) {
             if ((keys & KEY_A) || tickRoll(elapsed)) pop(now);
@@ -620,6 +776,49 @@ class Player {
             const float y = 183 + i * 22.f - cinemaOffset;
             if (y >= 35 && y < 187) font.draw(cinema[i], 15, y, white);
         }
+    }
+    bool showingSaves() const {
+        return !panels.empty() && (panels.back().menu == Menu::Saves || panels.back().menu == Menu::Overwrite);
+    }
+    void drawSaveGrid(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus) const {
+        const int selectedSlot = panels[panels.size() - (panels.back().menu == Menu::Overwrite ? 2 : 1)].row;
+        font.draw("存档管理", 14, 7, white);
+        for (int i = 0; i < static_cast<int>(slotCards.size()); ++i) {
+            const auto& card = *slotCards[gridSlot(i)];
+            const int x = 12 + (i % 2) * 190, y = 32 + (i / 2) * 39;
+            const bool selected = i == selectedSlot;
+            box(x, y, 186, 35, selected ? focus : panel);
+            if (selected) box(x, y, 3, 35, accent);
+            font.draw(slotName(gridSlot(i)), x + 9, y, selected ? accent : white, 0.85f);
+            if (!card.timestamp.empty()) {
+                const auto timestamp = rl::utf8(card.timestamp);
+                const int width = font.width(timestamp);
+                const float scale = std::min(0.65f, 113.f / width);
+                font.draw(timestamp, x + 176 - width * scale, y + 2, muted, scale);
+            }
+            auto detail = font.wrap(card.present ? card.location : card.unreadable ? "读取失败" : "空槽位", 178);
+            font.draw(detail.front(), x + 9, y + 16,
+                card.present ? white : card.unreadable ? slotColor(SlotTone::Error, accent) : muted, 0.83f);
+        }
+    }
+    void drawSaveControls(uint32_t white, uint32_t muted, uint32_t accent, uint32_t focus) const {
+        const auto& p = panels.back();
+        font.draw("存档管理", 14, 7, white);
+        font.draw("B 返回", 10, 215, white, 0.87f);
+        if (p.menu == Menu::Overwrite) {
+            font.draw("覆盖" + slotName(gridSlot(panels[panels.size() - 2].row)) + "？", 15, 49, white);
+            for (int i = 0; i < 2; ++i) {
+                const int y = 81 + i * 35;
+                if (p.row == i) box(12, y, 296, 31, focus);
+                font.draw(i == 0 ? "取消" : "覆盖", 20, y + 5, p.row == i ? accent : white);
+            }
+            font.draw("A 确认", 116, 215, muted, 0.87f);
+        } else {
+            font.draw("方向键 / 摇杆选择槽位", 15, 48, white);
+            font.draw(p.row == 0 ? "自动存档仅可读取" : "L 保存", 15, 84, muted);
+            font.draw("R 读取", 15, 111, muted);
+        }
+        if (!notice.empty()) font.draw(notice, 15, 157, slotColor(noticeTone, accent), promptScale);
     }
     void drawDialogue(u64 now, uint32_t white, uint32_t muted) {
         constexpr float panelDepth = 0.93f;
@@ -688,15 +887,16 @@ class Player {
             drawHistoryRow(row, y, active ? focus : panel, white, active ? accent : muted);
         }
     }
-    void drawHistory(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus) {
+    void drawHistory(uint32_t white, uint32_t muted, uint32_t accent, uint32_t panel, uint32_t focus,
+                     bool showIndicators) {
         font.draw("日志", 14, 7, white);
-        if (notice.empty() && speed != Speed::Normal)
+        if (showIndicators && notice.empty() && speed != Speed::Normal)
             font.draw(speed == Speed::Auto ? "自动" : "快进", 154, 8, accent, 0.83f);
         if (historyPreviews.empty()) {
             font.draw("暂无记录", 18, 48, muted);
             return;
         }
-        if (historyMaxScroll() > 0) {
+        if (showIndicators && historyMaxScroll() > 0) {
             const int top = std::lround(historyScroll), bottom = top + historyHeight;
             int first = 0, last = 0;
             for (const auto& row : historyPreviews) {
@@ -780,8 +980,8 @@ class Player {
             font.draw("暂无记录", 15, 46, muted);
             return;
         }
-        if (p.menu == Menu::Main) font.draw("槽 " + std::to_string(saveSlot + 1), 240, 215, muted, 0.87f);
-        else font.draw(std::to_string(p.row + 1) + "/" + std::to_string(rows.size()), 248, 215, muted, 0.87f);
+        if (p.menu != Menu::Main)
+            font.draw(std::to_string(p.row + 1) + "/" + std::to_string(rows.size()), 248, 215, muted, 0.87f);
         if (p.menu == Menu::History) {
             drawHistoryList(p.scroll, p.row, white, muted, accent, panel, focus);
             return;
@@ -823,7 +1023,7 @@ public:
         const auto existing = slots.progress();
         vm.progress = existing ? *existing : checkpoint.progress().value();
         vm.load(checkpoint.slot(0).value());
-        step(svcGetSystemTick());
+        step(svcGetSystemTick(), false);
         aptHook(&hook, lifecycle, this);
     }
     ~Player() { aptUnhook(&hook); }
@@ -847,8 +1047,11 @@ public:
         touchPosition touch{};
         if (held & KEY_TOUCH) hidTouchRead(&touch);
         if (fullUi()) {
+            const auto next = held & (KEY_L | KEY_R);
+            if (panels.empty() && next != shoulder && (next == KEY_L || next == KEY_R)) slotToastUntil = 0;
+            shoulder = next;
             const bool footer = (keys & KEY_TOUCH) && touch.py >= advanceY;
-            if (!panels.empty()) { updatePanel(keys, touch, now, elapsed); return; }
+            if (!panels.empty()) { updatePanel(keys, repeat, touch, now, elapsed); return; }
             if (!cinema.empty()) {
                 if ((keys & (KEY_A | KEY_START)) || (footer && touch.px < 104) || tickRoll(elapsed))
                     proceed(now);
@@ -856,11 +1059,20 @@ public:
             }
             if ((keys & KEY_START) || (footer && touch.px >= 104 && touch.px < 212)) { push(Menu::Main); return; }
             if ((keys & KEY_SELECT) || (footer && touch.px < 104)) { push(Menu::Chapters); return; }
-            if (keys & KEY_LEFT) { push(Menu::History); return; }
-            if ((keys & KEY_RIGHT) && event().kind == rl::Event::Dialogue) {
-                playMode(speed == Speed::Auto ? Speed::Normal : Speed::Auto, now);
+            const auto slotKeys = keys & (KEY_DLEFT | KEY_DRIGHT);
+            if (slotKeys == KEY_DLEFT || slotKeys == KEY_DRIGHT) {
+                const int count = rl::Saves::manualCount;
+                saveSlot = (saveSlot + (slotKeys == KEY_DLEFT ? count - 1 : 1)) % count;
+                if (shoulder == KEY_L || shoulder == KEY_R) slotToastUntil = 0;
+                else announceSlot(slotSummary(saveSlot), svcGetSystemTick());
+            }
+            if (shoulder == KEY_R) slotCard(saveSlot);
+            if (keys & KEY_X) {
+                if (shoulder == KEY_L) save(saveSlot, now);
+                else if (shoulder == KEY_R) load(saveSlot, now);
                 return;
             }
+            if (slotKeys) return;
             if (event().kind == rl::Event::AutoMode) { proceed(now); return; }
             if (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait) {
                 if (historyTouchY < 0 && !(keys & KEY_TOUCH))
@@ -890,13 +1102,12 @@ public:
             }
             return;
         }
-        if (keys & KEY_L) saveSlot = 0;
-        if (keys & KEY_R) saveSlot = 1;
-        if (keys & KEY_X) {
-            save();
-            return;
+        if (!fullUi()) {
+            if (keys & KEY_L) saveSlot = 0;
+            if (keys & KEY_R) saveSlot = 1;
+            if (keys & KEY_X) { save(saveSlot, now); return; }
+            if (keys & KEY_Y) { load(saveSlot, now); return; }
         }
-        if (keys & KEY_Y) { load(saveSlot, now); return; }
         if (finished) return;
         if (event().kind == rl::Event::ChoiceMenu) {
             const int n = choices.size();
@@ -940,7 +1151,8 @@ public:
         const auto focus = rgba(53, 73, 95);
         C2D_TargetClear(upper, rgba(0, 0, 0));
         C2D_SceneBegin(upper);
-        if (!panels.empty() && panels.back().menu == Menu::Chart) drawChartMap();
+        if (showingSaves()) drawSaveGrid(white, muted, accent, panel, focus);
+        else if (!panels.empty() && panels.back().menu == Menu::Chart) drawChartMap();
         else {
             const bool dialogue = fullUi() && panels.empty() && !finished && event().kind == rl::Event::Dialogue;
             stage.draw(now, dialogue);
@@ -952,14 +1164,16 @@ public:
         box(0, advanceY, 320, 33, panel);
         box(0, advanceY, 104, 33, focus);
         hits.clear();
+        if (showingSaves()) { drawSaveControls(white, muted, accent, focus); return; }
         if (!panels.empty()) {
             drawPanel(white, muted, accent, panel, focus);
             if (!notice.empty()) {
                 box(95, 5, 140, 23, panel);
-                font.draw(notice, 100, 7, accent, 0.79f);
+                font.draw(notice, 100, 7, accent, promptScale);
             }
             return;
         }
+        const auto slotMessage = fullUi() && (pausable() || event().kind == rl::Event::Wait) ? slotHint(now) : SlotMessage{};
         if (fullUi()) {
             font.draw("流程图", 10, 215, white, 0.87f);
             font.draw("START 菜单", 116, 215, white, 0.87f);
@@ -990,7 +1204,7 @@ public:
             font.draw("样段结束", 14, 7, accent);
             font.draw("可打开流程图回看，或读取存档。", 14, 52, white);
         } else if (fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait)) {
-            drawHistory(white, muted, accent, panel, focus);
+            drawHistory(white, muted, accent, panel, focus, slotMessage.text.empty());
         } else if (event().kind == rl::Event::Dialogue) {
             font.draw(event().speaker.empty() ? "剧情" : event().speaker, 14, 7, white);
             if (speed != Speed::Normal) font.draw(speed == Speed::Auto ? "自动" : "快进", 273, 7, accent, 0.83f);
@@ -1043,13 +1257,24 @@ public:
         } else {
             font.draw("演出中", 14, 7, muted);
         }
-        if (!notice.empty()) {
+        if (!slotMessage.text.empty()) {
+            const int x = event().kind == rl::Event::ChoiceMenu ? 104 : 70;
+            constexpr float timeScale = 0.61f;
+            const auto time = rl::utf8(slotMessage.timestamp);
+            const int space = time.empty() ? 0 : 6 + static_cast<int>(std::ceil(font.width(time) * timeScale));
+            const auto text = fitPrompt(slotMessage.text, 310 - x - space);
+            font.draw(text, x, 10, slotColor(slotMessage.tone, accent), promptScale);
+            if (!time.empty())
+                font.draw(time, x + font.width(text) * promptScale + 6, 11, muted, timeScale);
+        } else if (!notice.empty()) {
             const bool historyVisible = fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait);
             box(historyVisible ? 78 : 12, historyVisible ? 7 : 187, historyVisible ? 145 : 296, 19, panel);
-            font.draw(notice, historyVisible ? 82 : 16, historyVisible ? 7 : 187, accent, 0.81f);
+            font.draw(notice, historyVisible ? 82 : 16, historyVisible ? 9 : 187, slotColor(noticeTone, accent),
+                historyVisible ? promptScale : 0.81f);
         } else if (!audio.available) {
             const bool historyVisible = fullUi() && (event().kind == rl::Event::Dialogue || event().kind == rl::Event::Wait);
-            font.draw("DSP 未就绪", historyVisible ? 82 : 15, historyVisible ? 8 : 187, muted, 0.80f);
+            font.draw("DSP 未就绪", historyVisible ? 82 : 15, historyVisible ? 9 : 187, muted,
+                historyVisible ? promptScale : 0.80f);
         }
     }
 };

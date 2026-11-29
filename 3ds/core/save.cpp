@@ -10,6 +10,12 @@
 
 namespace rl {
 namespace {
+std::string slotName(int n) {
+    if (n == Saves::autoSlot) return "auto";
+    if (n < 0 || n >= Saves::manualCount) throw std::runtime_error("invalid slot");
+    return "slot" + std::to_string(n);
+}
+
 struct Encoder {
     std::string bytes;
     void number(uint32_t n) {
@@ -53,27 +59,31 @@ uint32_t checksum(std::string_view s) {
 struct Generation {
     uint32_t number = 0;
     std::string body;
+    bool present = false;
 };
 Generation loadGeneration(const std::string& file, const std::string& content) {
     std::ifstream in(file, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return {};
     const auto size = in.tellg();
-    if (size < 80 || size > 2 * 1024 * 1024) return {};
+    if (size < 80 || size > 2 * 1024 * 1024) return {0, {}, true};
     std::string data(size, '\0');
     if (!in.seekg(0).read(data.data(), size) || data.substr(0, 4) != "RLS1" ||
-        data.compare(4, 64, content) != 0) return {};
+        data.compare(4, 64, content) != 0) return {0, {}, true};
     Decoder fields{std::string_view(data).substr(68)};
     const auto n = fields.number();
     const auto length = fields.number();
     const auto check = fields.number();
-    if (!n || length != fields.bytes.size() || (checksum(fields.bytes) ^ n) != check) return {};
-    return {n, std::string(fields.bytes)};
+    if (!n || length != fields.bytes.size() || (checksum(fields.bytes) ^ n) != check) return {0, {}, true};
+    return {n, std::string(fields.bytes), true};
 }
 }
 
 Saves::Saves(std::string dir, std::string contentId) : root(std::move(dir)), content(std::move(contentId)) {}
-std::string Saves::read(const std::string& name) const {
+std::string Saves::read(const std::string& name, bool rejectInvalid) const {
     const auto a = loadGeneration(root + "/" + name + ".0", content);
     const auto b = loadGeneration(root + "/" + name + ".1", content);
+    if (rejectInvalid && !a.number && !b.number && (a.present || b.present))
+        throw std::runtime_error("no valid generation for " + name);
     return a.number > b.number ? a.body : b.body;
 }
 void Saves::write(const std::string& name, const std::string& body) const {
@@ -148,9 +158,9 @@ void Saves::progress(const Progress& p) const {
     }
     write("global", e.bytes);
 }
-std::optional<Session> Saves::slot(int n) const {
-    if (n < 0 || n > 1) throw std::runtime_error("invalid slot");
-    const auto bytes = read("slot" + std::to_string(n));
+std::optional<Session> Saves::slot(int n, std::string* timestamp) const {
+    if (timestamp) timestamp->clear();
+    const auto bytes = read(slotName(n), true);
     if (bytes.empty()) return {};
     Decoder d{bytes};
     Session s;
@@ -167,7 +177,7 @@ std::optional<Session> Saves::slot(int n) const {
     Stage::fields(s.stage, [&](auto&... ns) { ((ns = static_cast<int32_t>(d.number())), ...); });
     if (!d.bytes.empty()) {
         const auto modes = d.number();
-        if (modes > 7) throw std::runtime_error("invalid save session modes");
+        if (modes > 15) throw std::runtime_error("invalid save session modes");
         s.autoModeLocked = (modes & 1) != 0;
         s.fromBadEnd = (modes & 2) != 0;
         if (modes & 4) {
@@ -176,12 +186,17 @@ std::optional<Session> Saves::slot(int n) const {
             for (uint32_t i = 0; i < count; ++i)
                 s.history.push_back({d.string(), d.string(), d.string()});
         }
+        if (modes & 8) {
+            const auto stamp = d.string();
+            if (stamp.size() != 19) throw std::runtime_error("invalid save timestamp");
+            if (timestamp) *timestamp = stamp;
+        }
     }
     d.finish();
     return s;
 }
-void Saves::slot(int n, const Session& s) const {
-    if (n < 0 || n > 1) throw std::runtime_error("invalid slot");
+void Saves::slot(int n, const Session& s, const std::string& timestamp) const {
+    const auto name = slotName(n);
     Encoder e;
     e.string(s.script);
     e.number(s.resume);
@@ -193,8 +208,10 @@ void Saves::slot(int n, const Session& s) const {
     e.set(s.flags);
     e.string(s.stage.speaker);
     Stage::fields(s.stage, [&](const auto&... ns) { (e.number(ns), ...); });
-    if (s.autoModeLocked || s.fromBadEnd || !s.history.empty()) {
-        e.number(unsigned(s.autoModeLocked) | unsigned(s.fromBadEnd) << 1 | unsigned(!s.history.empty()) << 2);
+    if (!timestamp.empty() && timestamp.size() != 19) throw std::runtime_error("invalid save timestamp");
+    if (s.autoModeLocked || s.fromBadEnd || !s.history.empty() || !timestamp.empty()) {
+        e.number(unsigned(s.autoModeLocked) | unsigned(s.fromBadEnd) << 1 |
+            unsigned(!s.history.empty()) << 2 | unsigned(!timestamp.empty()) << 3);
         if (!s.history.empty()) {
             e.number(s.history.size());
             for (const auto& entry : s.history) {
@@ -203,7 +220,8 @@ void Saves::slot(int n, const Session& s) const {
                 e.string(entry.voice);
             }
         }
+        if (!timestamp.empty()) e.string(timestamp);
     }
-    write("slot" + std::to_string(n), e.bytes);
+    write(name, e.bytes);
 }
 }

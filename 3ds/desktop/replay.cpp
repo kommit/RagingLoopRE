@@ -163,9 +163,12 @@ void recover(const rl::Vm& vm, const std::string& dir) {
     later.autoModeLocked = true;
     later.fromBadEnd = true;
     later.history = {{"speaker", "first line\nsecond line", "voice1"}, {"", "next line", ""}};
-    disk.slot(0, later);
-    const auto latest = disk.slot(0);
+    const std::string stamp = "2026-11-29 08:09:10";
+    disk.slot(0, later, stamp);
+    std::string timestamp;
+    const auto latest = disk.slot(0, &timestamp);
     if (!disk.progress()->flags.count(2001) || !latest || latest->cmp != later.cmp ||
+        timestamp != stamp ||
         !latest->autoModeLocked || !latest->fromBadEnd || latest->history.size() != 2 ||
         latest->history[0].speaker != later.history[0].speaker ||
         latest->history[0].text != later.history[0].text ||
@@ -177,10 +180,10 @@ void recover(const rl::Vm& vm, const std::string& dir) {
     std::filesystem::resize_file(path + "/global.1", 88);
     std::filesystem::resize_file(path + "/slot0.1", 88);
     const auto restored = disk.progress();
-    const auto slot = disk.slot(0);
+    const auto slot = disk.slot(0, &timestamp);
     if (!restored || restored->flags != old.flags || restored->read != old.read ||
         restored->labels != old.labels || restored->bonuses != old.bonuses ||
-        !slot || slot->cmp != vm.session.cmp)
+        !slot || slot->cmp != vm.session.cmp || !timestamp.empty())
         throw std::runtime_error("previous complete save was not recovered");
 
     // Reuse both files after a failed save, including a write shorter than
@@ -199,6 +202,29 @@ void recover(const rl::Vm& vm, const std::string& dir) {
     if (disk.progress()->flags != newer.flags || disk.progress()->read != newer.read ||
         disk.slot(0)->cmp != later.cmp)
         throw std::runtime_error("reused save generation did not recover after interruption");
+
+    for (int n = 1; n < rl::Saves::manualCount; ++n) {
+        if (disk.slot(n)) throw std::runtime_error("unused manual slot is populated");
+        auto manual = vm.capture();
+        manual.cmp = n;
+        disk.slot(n, manual);
+    }
+    if (disk.slot(rl::Saves::autoSlot)) throw std::runtime_error("manual save changed the automatic slot");
+    disk.slot(rl::Saves::autoSlot, later, stamp);
+    disk.slot(rl::Saves::autoSlot, vm.capture(), "2026-11-29 08:10:30");
+    std::filesystem::resize_file(path + "/auto.1", 88);
+    const auto automatic = disk.slot(rl::Saves::autoSlot, &timestamp);
+    if (!automatic || automatic->cmp != later.cmp || timestamp != stamp)
+        throw std::runtime_error("automatic save did not recover after interruption");
+    for (int n = 1; n < rl::Saves::manualCount; ++n) {
+        const auto manual = disk.slot(n);
+        if (!manual || manual->cmp != n) throw std::runtime_error("manual slots were not independent");
+    }
+    std::filesystem::resize_file(path + "/slot8.0", 88);
+    bool rejected = false;
+    try { disk.slot(8); }
+    catch (const std::runtime_error&) { rejected = true; }
+    if (!rejected) throw std::runtime_error("unreadable slot was reported as empty");
 }
 }
 
